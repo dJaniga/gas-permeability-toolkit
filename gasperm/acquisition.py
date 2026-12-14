@@ -63,6 +63,7 @@ from gasperm.pulse_decay import (
     pore_volume_cm3,
     storage_ratios,
 )
+from gasperm.reading_log import ReadingLog
 from gasperm.steady_state import SteadyStateDetector, signals_from_reading
 from gasperm.uncertainty import (
     MeasurementPoint,
@@ -204,6 +205,46 @@ def _mean_stddev(values: Sequence[float]) -> tuple[float, float]:
     return mean, (statistics.stdev(values) if len(values) > 1 else 0.0)
 
 
+def _series_of(readings: Sequence[Reading]) -> tuple[Sequence[float], Sequence[float]]:
+    """``(elapsed_s, P1 - P2)`` of every reading.
+
+    A :class:`ReadingLog` keeps both resident as compact arrays, so asking for
+    them neither reads the CSV back nor builds two 500k-element lists.
+    """
+    if isinstance(readings, ReadingLog):
+        return readings.elapsed, readings.deltas
+    return (
+        [r.elapsed_s for r in readings],
+        [r.delta_pressure_atm for r in readings],
+    )
+
+
+def _window_of(
+    readings: Sequence[Reading],
+    start_s: float | None,
+    end_s: float | None,
+    *,
+    usable_only: bool = False,
+) -> Sequence:
+    """The readings with ``start_s <= elapsed_s <= end_s`` (``None`` = open).
+
+    For a :class:`ReadingLog` the window comes back as a ``SlimWindow``: it can
+    span the whole run, and the reductions that consume it read a dozen numeric
+    fields, never the full record. For a plain list -- ``reprocess`` and the
+    tests -- it is the same list comprehension as before, so those paths are
+    numerically untouched.
+    """
+    if isinstance(readings, ReadingLog):
+        return readings.between(start_s, end_s, slim=True, usable_only=usable_only)
+    return [
+        r
+        for r in readings
+        if (start_s is None or r.elapsed_s >= start_s)
+        and (end_s is None or r.elapsed_s <= end_s)
+        and (not usable_only or r.permeability_darcy is not None)
+    ]
+
+
 def _pulse_from(
     readings: Sequence[Reading], processor: PulseProcessor, fit
 ) -> tuple[float, float]:
@@ -227,16 +268,15 @@ def _pulse_from(
     from gasperm.pulse_decay import PulseDecayInputError, find_pulse
 
     try:
-        index, peak = find_pulse(
-            [r.elapsed_s for r in readings], [r.delta_pressure_atm for r in readings]
-        )
+        times, deltas = _series_of(readings)
+        index, peak = find_pulse(times, deltas)
     except (PulseDecayInputError, ValueError, IndexError):
         monitor = processor.monitor
         return (
             monitor.pulse_amplitude_atm or fit.amplitude_atm,
             monitor.status.pulse_at_elapsed_s or 0.0,
         )
-    return peak, readings[index].elapsed_s
+    return peak, times[index]
 
 
 def _pressures_at(
@@ -254,7 +294,10 @@ def _pressures_at(
     was detected on its very last sample reports the condition as unknown
     rather than reaching for whatever is nearest.
     """
-    reading = next((r for r in readings if r.elapsed_s >= elapsed_s), None)
+    if isinstance(readings, ReadingLog):
+        reading = readings.first_at_or_after(elapsed_s)
+    else:
+        reading = next((r for r in readings if r.elapsed_s >= elapsed_s), None)
     if reading is None:
         return None, None
     return reading.inlet_pressure_atm, reading.downstream_pressure_atm
@@ -650,7 +693,10 @@ class _LoopBase:
         self._clock = clock
         self._sleep = sleep
 
-        self.readings: list[Reading] = []
+        #: Every reading taken. A ``list``-compatible log that, once ``collect``
+        #: attaches the run's CSV, keeps only a bounded tail in memory -- see
+        #: :mod:`gasperm.reading_log`.
+        self.readings = ReadingLog()
         self.warnings: list[str] = []
         self._stop_requested = False
         self._stop_reason = ""
@@ -750,7 +796,7 @@ class _LoopBase:
         """
         if not self.late_slots or len(self.readings) < 2:
             return
-        span_s = self.readings[-1].elapsed_s - self.readings[0].elapsed_s
+        span_s = self.readings.elapsed[-1] - self.readings.elapsed[0]
         if span_s <= 0.0:
             return
         achieved_hz = (len(self.readings) - 1) / span_s
@@ -877,7 +923,7 @@ class AcquisitionLoop(_LoopBase):
 
     # -- main loop --------------------------------------------------------
 
-    def run(self, *, install_signal_handler: bool = True) -> list[Reading]:
+    def run(self, *, install_signal_handler: bool = True) -> Sequence[Reading]:
         """Sample until a stop condition is met."""
         interval_s = 1.0 / self.config.hardware.daq.sample_rate_hz
         run_config = self.config.run
@@ -990,20 +1036,18 @@ class AcquisitionLoop(_LoopBase):
         """The confirmed steady stretch, as indices into :attr:`readings`."""
         if self.steady_start_s is None or self.steady_end_s is None:
             return None
-        indices = [
-            i
-            for i, reading in enumerate(self.readings)
-            if self.steady_start_s <= reading.elapsed_s <= self.steady_end_s
-            and reading.permeability_darcy is not None
-        ]
-        if not indices:
+        first, last, count = self.readings.usable_span(
+            self.steady_start_s, self.steady_end_s
+        )
+        if first is None or last is None:
             return None
+        elapsed = self.readings.elapsed
         return SteadyStateWindow(
-            start_elapsed_s=self.readings[indices[0]].elapsed_s,
-            end_elapsed_s=self.readings[indices[-1]].elapsed_s,
-            sample_count=len(indices),
-            start_index=indices[0],
-            end_index=indices[-1],
+            start_elapsed_s=elapsed[first],
+            end_elapsed_s=elapsed[last],
+            sample_count=count,
+            start_index=first,
+            end_index=last,
         )
 
     def summarize(self, csv_path: str | None = None) -> RunSummary:
@@ -1061,7 +1105,7 @@ class PulseDecayLoop(_LoopBase):
         """Whether a pulse was ever applied."""
         return self.status.pulse_at_elapsed_s is not None
 
-    def run(self, *, install_signal_handler: bool = True) -> list[Reading]:
+    def run(self, *, install_signal_handler: bool = True) -> Sequence[Reading]:
         """Sample until the decay completes or a stop condition is met."""
         interval_s = 1.0 / self.config.hardware.daq.sample_rate_hz
         run_config = self.config.run
@@ -1175,8 +1219,7 @@ class PulseDecayLoop(_LoopBase):
         pulse_config = self.config.run.pulse_decay
         if len(self.readings) < 3:
             return None
-        times = [r.elapsed_s for r in self.readings]
-        deltas = [r.delta_pressure_atm for r in self.readings]
+        times, deltas = _series_of(self.readings)
         try:
             peak_index, peak_value = find_pulse(times, deltas)
             if peak_value < pulse_config.min_pulse_pressure_atm:
@@ -1396,8 +1439,12 @@ def summarize_run(
     Raises:
         ValueError: no reading produced a usable permeability at all.
     """
-    usable = [r for r in readings if r.permeability_darcy is not None]
-    if not usable:
+    if isinstance(readings, ReadingLog):
+        first, last = readings.first_usable, readings.last_usable
+    else:
+        usable = [r for r in readings if r.permeability_darcy is not None]
+        first, last = (usable[0], usable[-1]) if usable else (None, None)
+    if first is None or last is None:
         raise ValueError(
             "No sample produced a usable permeability. Check that inlet pressure "
             "exceeded outlet pressure and that gas was flowing."
@@ -1406,21 +1453,22 @@ def summarize_run(
     collected_warnings = list(warnings)
 
     if steady_window is not None:
-        window_readings = [
-            r
-            for r in usable
-            if steady_window.start_elapsed_s <= r.elapsed_s <= steady_window.end_elapsed_s
-        ]
+        window_readings = _window_of(
+            readings,
+            steady_window.start_elapsed_s,
+            steady_window.end_elapsed_s,
+            usable_only=True,
+        )
     else:
-        cutoff = usable[-1].elapsed_s - config.run.averaging_window_s
-        window_readings = [r for r in usable if r.elapsed_s >= cutoff]
+        cutoff = last.elapsed_s - config.run.averaging_window_s
+        window_readings = _window_of(readings, cutoff, None, usable_only=True)
         collected_warnings.append(
             "Steady state was never confirmed. The figures below describe the trailing "
             f"{config.run.averaging_window_s:g} s of an unsettled run and are NOT a "
             "representative permeability for this sample."
         )
     if not window_readings:
-        window_readings = usable[-1:]
+        window_readings = [last]
 
     permeabilities = [r.permeability_darcy for r in window_readings]
     mean_k, stddev_k = _mean_stddev(permeabilities)
@@ -1499,7 +1547,6 @@ def summarize_run(
         )
     )
 
-    first, last = usable[0], usable[-1]
     return RunSummary(
         sample_id=config.sample.id,
         gas_name=config.run.gas.name,
@@ -1783,7 +1830,7 @@ def summarize_pulse_decay_run(
                 "No decay could be fitted, so this run did NOT measure the sample's "
                 "permeability. The readings are recorded for inspection."
             )
-        window = list(readings)
+        window = _window_of(readings, None, None)
         mean_p, _ = _mean_stddev([r.mean_pressure_atm for r in window])
         mean_t, _ = _mean_stddev([r.temperature_c for r in window])
         mean_inlet, mean_downstream = _mean_pressure_pair(window)
@@ -1811,9 +1858,9 @@ def summarize_pulse_decay_run(
             warnings=collected_warnings,
         )
 
-    window = [
-        r for r in readings if fit.start_elapsed_s <= r.elapsed_s <= fit.end_elapsed_s
-    ] or list(readings)
+    window = _window_of(readings, fit.start_elapsed_s, fit.end_elapsed_s) or _window_of(
+        readings, None, None
+    )
     mean_p, _ = _mean_stddev([r.mean_pressure_atm for r in window])
     mean_t, _ = _mean_stddev([r.temperature_c for r in window])
     mean_mu, _ = _mean_stddev([r.viscosity_cp for r in window])

@@ -1161,6 +1161,12 @@ def collect_command(
         config, processor, analog_source, temperature_source, on_reading=on_reading
     )
 
+    # `on_reading` writes every sample to the CSV, so the log may let the oldest
+    # go from memory and read them back from the file when the run is summarised.
+    loop.readings.attach(
+        writer.readings_path, writer.flush, config.run.max_readings_in_memory
+    )
+
     typer.secho(f"\nRecording to {writer.directory}   (Ctrl+C to stop)", fg=typer.colors.CYAN)
     meter_text = (
         "no flowmeter (pulse decay measures no flow)"

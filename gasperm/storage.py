@@ -47,7 +47,9 @@ __all__ = [
     "RunRecord",
     "RunWriter",
     "find_runs",
+    "iter_readings",
     "read_readings_csv",
+    "reading_from_row",
     "read_run_metadata",
     "run_directory_name",
     "runs_for_sample",
@@ -238,6 +240,16 @@ class RunWriter:
             self._handle.flush()
             self._since_flush = 0
 
+    def flush(self) -> None:
+        """Push buffered rows to disk. A no-op once the file is closed.
+
+        ``collect`` calls this before it lets the in-memory log forget the
+        oldest readings, because those are then read back from this file.
+        """
+        if self._handle is not None:
+            self._handle.flush()
+            self._since_flush = 0
+
     def close(self) -> None:
         """Flush and close the CSV. Safe to call more than once."""
         handle, self._handle = self._handle, None
@@ -362,6 +374,72 @@ def read_readings_csv(path: str | Path) -> list[dict[str, Any]]:
             )
             rows.append(parsed)
     return rows
+
+
+def _flag(value: str | None) -> bool:
+    return str(value or "").strip() in ("1", "True", "true")
+
+
+def reading_from_row(row: Mapping[str, str | None]) -> Reading:
+    """Rebuild a :class:`Reading` from one ``readings.csv`` row.
+
+    The inverse of :func:`_reading_row`: a blank optional cell is ``None`` and
+    the ``0/1`` flags are booleans again. Values come back at the CSV's own
+    precision (eight significant figures; ``elapsed_s`` to four decimals).
+
+    Distinct from :func:`read_readings_csv`, which returns the detector's
+    signal dicts, and from ``reprocess.read_raw_samples``, which returns raw
+    voltages only. This is the full derived record, as the live loop made it.
+    """
+
+    def number(name: str) -> float | None:
+        return _float_or_none(row.get(name))
+
+    def required(name: str) -> float:
+        value = number(name)
+        if value is None:
+            raise ValueError(f"readings.csv row has no usable {name!r}: {row.get(name)!r}")
+        return value
+
+    return Reading(
+        index=int(required("index")),
+        timestamp=datetime.fromisoformat(str(row["timestamp_utc"])),
+        elapsed_s=required("elapsed_s"),
+        inlet_voltage=required("inlet_voltage_V"),
+        outlet_voltage=required("outlet_voltage_V"),
+        flow_voltage=number("flow_voltage_V"),
+        temperature_raw=(row.get("temperature_raw") or None),
+        inlet_pressure_atm=required("inlet_pressure_atm"),
+        outlet_pressure_atm=required("outlet_pressure_atm"),
+        downstream_pressure_atm=required("downstream_pressure_atm"),
+        mean_pressure_atm=required("mean_pressure_atm"),
+        flow_cm3_s=number("flow_cm3_s"),
+        flow_reference_cm3_s=number("flow_reference_cm3_s"),
+        flow_reference_pressure_atm=number("flow_reference_pressure_atm"),
+        temperature_c=required("temperature_C"),
+        temperature_ok=_flag(row.get("temperature_ok")),
+        temperature_stale=_flag(row.get("temperature_stale")),
+        temperature_age_s=number("temperature_age_s"),
+        viscosity_cp=required("viscosity_cP"),
+        compressibility_z=number("compressibility_Z"),
+        permeability_darcy=number("permeability_D"),
+        permeability_darcy_avg=number("permeability_avg_D"),
+        steady_state=_flag(row.get("steady_state")),
+        steady_state_passes=int(number("steady_state_passes") or 0),
+        decay_fraction=number("decay_fraction"),
+        note=(row.get("note") or None),
+    )
+
+
+def iter_readings(path: str | Path):
+    """Stream a run's readings one at a time, in constant memory.
+
+    ``collect`` reads its own CSV back through this once the in-memory log has
+    let the oldest samples go (``run.max_readings_in_memory``).
+    """
+    with Path(path).open("r", encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle):
+            yield reading_from_row(row)
 
 
 def read_run_metadata(path: str | Path) -> dict[str, Any]:

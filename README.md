@@ -239,8 +239,14 @@ settles is written in full but marked not representative, and `klinkenberg`
 refuses it unless you pass `--allow-unsteady`. Exit code 2 means the run
 produced no confirmed measurement.
 
+A long run does not grow in memory: `collect` keeps the newest
+`run.max_readings_in_memory` readings (default 20 000, about two hours at
+10 Hz) and reads older ones back from the run's own `readings.csv` when it
+summarises. `null` keeps everything.
+
 Details: [steady state](MANUAL.md#steady-state-is-required-not-optional),
 [the live plot](MANUAL.md#watching-it-live),
+[long runs and memory](MANUAL.md#long-runs-and-memory),
 [a supplied P2](MANUAL.md#a-supplied-downstream-pressure),
 [pulse decay](MANUAL.md#pulse-decay).
 
