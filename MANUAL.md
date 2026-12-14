@@ -807,8 +807,8 @@ measured.
      4.5s      1.013e+04           101.3               0.412          3.301
 ```
 
-**It computes nothing and stores nothing** — no permeability, no gas lookup, no
-run directory, no CSV. That is what makes it a signal check rather than a
+**It computes nothing and, by default, stores nothing** — no permeability, no gas
+lookup, no run directory, no CSV. (`--save` is the one opt-in exception, below.) That is what makes it a signal check rather than a
 measurement: a command that also derived a permeability would have to invent a
 sample, a gas and a geometry to do it. It never asks for a sample file either; it
 describes the **bench**, reading `hardware.yaml` and `run.yaml` and stopping
@@ -878,6 +878,21 @@ of the traces** — preview runs no detector, so any criterion band would assert
 something never tested. The DAQ is sampled at `daq.sample_rate_hz` (or `--rate`)
 so the plot sees the real noise; the console refreshes at 2 Hz in place, and the
 final sample is always printed so a preview never ends on a stale line.
+
+**`--save FILE.csv` logs the readings, at an interval of its own.** The display and
+plot keep sampling at `--rate` so you still see the real noise; `--save-interval
+SECONDS` sets how often a row reaches the file (default: every sample). Each row is
+the **instantaneous** sample that falls on the interval — not an average, which would
+hide the spikes a signal check is there to find — and a stall that skips several
+intervals yields one row, not a burst. An interval finer than `1/rate` just means
+every sample. Columns carry their unit in the heading — `timestamp`, `elapsed_s`, then
+per signal `inlet_pressure [kPa]` and `inlet_pressure raw [V]` — so the file is the same
+whether or not `--volts` was passed; `pulse_dp`, the probe and bare channels have no
+separate raw column. A missing value is an empty cell. The file is created
+exclusively: an existing one is refused, before any hardware is opened. It is a log
+of a signal check, not a run: no run directory, no sidecar, nothing derived, and
+`klinkenberg`, `summarize` and the rest never see it. A failed write stops the
+preview with exit code 1 rather than carrying on unrecorded.
 
 The temperature probe is opened **only** if `temperature` is among the selected
 signals. Asked for explicitly and failing is fatal; merely part of the default

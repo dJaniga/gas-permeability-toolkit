@@ -1340,15 +1340,30 @@ def preview_command(
     samples: Optional[int] = typer.Option(
         None, "--samples", "-n", help="Stop after this many samples."
     ),
+    save: Optional[Path] = typer.Option(
+        None, "--save", metavar="FILE.csv",
+        help="Also log the readings to this CSV (calibrated and raw volts, one "
+             "column each). Never overwrites: an existing file is refused. "
+             "Without it nothing is written.",
+    ),
+    save_interval: Optional[float] = typer.Option(
+        None, "--save-interval", metavar="SECONDS",
+        help="Seconds between rows in the --save file. The display and plot keep "
+             "running at --rate; the file gets the instantaneous sample at each "
+             "interval. Default: every sample.",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
-    """Watch the rig's raw signals. Computes nothing, stores nothing.
+    """Watch the rig's raw signals. Computes nothing; stores nothing unless --save.
 
     A diagnostic view for checking that a transducer reads what you think it
     does, and how noisy it is right now -- with no plug in the holder and no
     run directory created. Only the channels you select are opened, which is
     what lets you look at the flowmeter a run is *not* using, or at a bare
     input, without editing a config file. Runs until Ctrl+C unless stopped.
+
+    --save adds a plain CSV of the same readings at its own --save-interval; it
+    still creates no run directory and derives nothing.
     """
     from gasperm.config import load_bench_config
     from gasperm.hardware.daq import DaqError, NiDaqAnalogInput
@@ -1358,6 +1373,7 @@ def preview_command(
         ConsoleThrottle,
         PreviewError,
         PreviewLoop,
+        PreviewRecorder,
         available_signals,
         describe_signals,
         format_preview_line,
@@ -1416,6 +1432,29 @@ def preview_command(
         _fail(f"--rate must be positive, got {rate_hz:g}.")
         return
 
+    # Checked before any hardware is touched: a typo in the path should not cost
+    # a DAQ task and a probe's startup wait.
+    if save is None and save_interval is not None:
+        _fail("--save-interval sets the interval of the --save file; pass --save FILE too.")
+        return
+    if save_interval is not None and save_interval <= 0.0:
+        _fail(f"--save-interval must be positive, got {save_interval:g}.")
+        return
+    if save is not None:
+        if save.exists():
+            _fail(f"{save} already exists; preview will not overwrite it. Choose another name.")
+            return
+        if not save.parent.is_dir():
+            _fail(f"Cannot save to {save}: directory {save.parent} does not exist.")
+            return
+        if save_interval is not None and save_interval < 1.0 / rate_hz:
+            typer.secho(
+                f"note: --save-interval {save_interval:g} s is finer than the "
+                f"sampling interval ({1.0 / rate_hz:g} s at {rate_hz:g} Hz); the "
+                "file will get every sample. Raise --rate for finer rows.",
+                fg=typer.colors.YELLOW,
+            )
+
     # Only what was selected is opened -- the whole point of the command.
     specs = preview_channel_specs(signals)
     wants_probe = any(s.from_probe for s in signals)
@@ -1470,17 +1509,43 @@ def preview_command(
             typer.secho(f"warning: live plot unavailable: {exc}", fg=typer.colors.YELLOW)
             live_plot = None
 
+    # Opened here, not earlier: the probe can be dropped above, and the header
+    # must list the columns that will actually exist.
+    recorder = None
+    if save is not None:
+        try:
+            recorder = PreviewRecorder(save, signals, save_interval).open()
+        except OSError as exc:
+            if analog_source is not None:
+                analog_source.close()
+            if temperature_source is not None:
+                temperature_source.close()
+            if live_plot is not None:
+                live_plot.close()
+            _fail(f"Cannot save to {save}: {exc}")
+            return
+
     typer.secho(
         f"\nPreviewing {len(signals)} signal(s) at {rate_hz:g} Hz   (Ctrl+C to stop)",
         fg=typer.colors.CYAN,
     )
     for line in describe_signals(signals, volts=volts):
         typer.secho(line, fg=typer.colors.CYAN)
-    typer.secho(
-        "Nothing is computed and nothing is written -- this is a signal check, "
-        "not a measurement.",
-        fg=typer.colors.CYAN,
-    )
+    if recorder is None:
+        typer.secho(
+            "Nothing is computed and nothing is written -- this is a signal check, "
+            "not a measurement.",
+            fg=typer.colors.CYAN,
+        )
+    else:
+        every = (
+            "every sample" if save_interval is None else f"every {save_interval:g} s"
+        )
+        typer.secho(
+            f"Saving to {save}, {every}. Still a signal check: nothing is computed "
+            "and no run directory is made.",
+            fg=typer.colors.CYAN,
+        )
     typer.echo("")
     typer.echo(preview_header(signals, volts=volts))
 
@@ -1498,11 +1563,21 @@ def preview_command(
         else:
             typer.echo(line)
 
+    save_error: list[str] = []
+
     def on_sample(sample) -> None:
         if live_plot is not None:
             # Buffering only; the drawing belongs to the main thread. See
             # `run_with_display`.
             live_plot.add(sample)
+        if recorder is not None and not save_error:
+            try:
+                recorder.offer(sample)
+            except OSError as exc:
+                # The loop swallows handler errors, which suits a display and
+                # not a log: stop, rather than carry on not recording.
+                save_error.append(f"could not write {save}: {exc}")
+                loop.request_stop(save_error[0])
         if throttle.due(time.monotonic()):
             show(sample)
 
@@ -1539,9 +1614,19 @@ def preview_command(
             typer.echo("")
         if live_plot is not None:
             live_plot.close()
+        if recorder is not None:
+            recorder.close()
 
+    if save_error:
+        typer.secho(f"\nPreview stopped: {save_error[0]}", fg=typer.colors.RED, err=True)
+        exit_code = 1
+    written = (
+        "Nothing was written."
+        if recorder is None
+        else f"{recorder.rows_written} row(s) saved to {save}."
+    )
     typer.secho(
-        f"\n{loop.sample_count} sample(s) previewed. Nothing was written.",
+        f"\n{loop.sample_count} sample(s) previewed. {written}",
         fg=typer.colors.GREEN,
     )
     if loop.stop_reason:

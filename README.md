@@ -189,6 +189,7 @@ gasperm preview -s pulse_dp:kPa                  # just the differential the met
 gasperm preview -s inlet_pressure:bar            # one signal, in a unit you choose
 gasperm preview --volts                          # raw volts, uncalibrated
 gasperm preview -s ai7 -d 30                     # an input the config says nothing about
+gasperm preview -s pulse --save pulse.csv --save-interval 5   # also log a row every 5 s
 ```
 
 | option | |
@@ -198,9 +199,11 @@ gasperm preview -s ai7 -d 30                     # an input the config says noth
 | `--volts` | raw voltage instead of the calibrated value |
 | `--plot`, `--plot-window`, `--plot-from-start` | live stacked panels |
 | `--rate`, `-d/--duration`, `-n/--samples` | sampling and stop conditions |
+| `--save FILE.csv` | also log the readings to a CSV; refuses an existing file |
+| `--save-interval SECONDS` | seconds between rows in that file (default: every sample); display keeps running at `--rate` |
 
-Computes nothing and stores nothing — no permeability, no run directory, no
-CSV. Only the channels you name are opened, which is what lets you watch the
+Computes nothing and, unless you pass `--save`, stores nothing — no permeability,
+no run directory. Only the channels you name are opened, which is what lets you watch the
 flowmeter a run is *not* using, or a bare `ai7`, without editing a config file.
 Details: [preview](MANUAL.md#preview).
 

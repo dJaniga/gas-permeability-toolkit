@@ -26,6 +26,7 @@ from gasperm.preview import (  # noqa: E402
     ConsoleThrottle,
     PreviewError,
     PreviewLoop,
+    PreviewRecorder,
     PreviewSample,
     available_signals,
     default_selection,
@@ -769,6 +770,86 @@ class TestPreviewPlot:
         plot.close()
 
 
+class TestRecorder:
+    """The ``--save`` file: decimated, instantaneous, never overwriting."""
+
+    def make(self, tmp_path, keys=("inlet_pressure",), interval_s=None):
+        config = GaspermConfig()
+        signals = resolve_signals(config, list(keys))
+        return PreviewRecorder(tmp_path / "log.csv", signals, interval_s).open()
+
+    @staticmethod
+    def rows(recorder):
+        import csv
+
+        recorder.close()
+        with open(recorder.path, newline="", encoding="utf-8") as handle:
+            return list(csv.DictReader(handle))
+
+    @staticmethod
+    def sample(elapsed, **values):
+        return PreviewSample(
+            index=0, elapsed_s=elapsed, values=values, raw={k: v / 100 for k, v in values.items()}
+        )
+
+    def test_every_sample_is_written_without_an_interval(self, tmp_path):
+        recorder = self.make(tmp_path)
+        for i in range(5):
+            recorder.offer(self.sample(i * 0.1, inlet_pressure=100.0 + i))
+        assert recorder.rows_written == 5
+
+    def test_an_interval_keeps_one_instantaneous_sample_per_slot(self, tmp_path):
+        recorder = self.make(tmp_path, interval_s=1.0)
+        for i in range(31):  # 3 s of a 10 Hz signal
+            recorder.offer(self.sample(i * 0.1, inlet_pressure=float(i)))
+        rows = self.rows(recorder)
+        # Slots at 0, 1, 2 and 3 s -- and the value is that sample's own, not a mean.
+        assert [float(r["elapsed_s"]) for r in rows] == pytest.approx([0.0, 1.0, 2.0, 3.0])
+        assert [float(r["inlet_pressure [kPa]"]) for r in rows] == [0.0, 10.0, 20.0, 30.0]
+
+    def test_a_stall_gives_one_row_not_a_burst(self, tmp_path):
+        recorder = self.make(tmp_path, interval_s=1.0)
+        recorder.offer(self.sample(0.0, inlet_pressure=1.0))
+        assert recorder.offer(self.sample(5.3, inlet_pressure=2.0))
+        assert not recorder.offer(self.sample(5.4, inlet_pressure=3.0))
+        assert recorder.offer(self.sample(6.0, inlet_pressure=4.0))
+        assert recorder.rows_written == 3
+
+    def test_the_header_carries_units_and_both_values(self, tmp_path):
+        recorder = self.make(tmp_path, keys=("inlet_pressure",))
+        recorder.offer(self.sample(0.0, inlet_pressure=250.0))
+        rows = self.rows(recorder)
+        assert list(rows[0]) == [
+            "timestamp", "elapsed_s", "inlet_pressure [kPa]", "inlet_pressure raw [V]",
+        ]
+        assert float(rows[0]["inlet_pressure [kPa]"]) == 250.0
+        assert float(rows[0]["inlet_pressure raw [V]"]) == 2.5
+
+    def test_a_differential_and_the_probe_have_no_raw_column(self, tmp_path):
+        recorder = self.make(tmp_path, keys=("pulse_dp", "temperature"))
+        columns = recorder.columns()
+        assert not any("raw" in c for c in columns)
+        assert any(c.startswith("pulse_dp [") for c in columns)
+
+    def test_a_missing_value_is_an_empty_cell(self, tmp_path):
+        recorder = self.make(tmp_path, keys=("inlet_pressure", "temperature"))
+        recorder.offer(self.sample(0.0, inlet_pressure=1.0))  # probe gave nothing
+        row = self.rows(recorder)[0]
+        assert row["temperature [C]"] == ""
+
+    def test_an_existing_file_is_never_overwritten(self, tmp_path):
+        (tmp_path / "log.csv").write_text("precious", encoding="utf-8")
+        signals = resolve_signals(GaspermConfig(), ["inlet_pressure"])
+        with pytest.raises(FileExistsError):
+            PreviewRecorder(tmp_path / "log.csv", signals).open()
+        assert (tmp_path / "log.csv").read_text(encoding="utf-8") == "precious"
+
+    def test_a_non_positive_interval_is_refused(self, tmp_path):
+        signals = resolve_signals(GaspermConfig(), ["inlet_pressure"])
+        with pytest.raises(ValueError):
+            PreviewRecorder(tmp_path / "x.csv", signals, 0.0)
+
+
 class TestBenchConfig:
     """Preview describes a rig, so it must load without a plug."""
 
@@ -1037,5 +1118,73 @@ class TestPreviewCommand:
     def test_the_flags_are_documented_in_help(self):
         result = runner.invoke(app, ["preview", "--help"], env={"COLUMNS": "200"})
         output = strip_ansi(result.output)
-        for flag in ("--signal", "--list", "--volts", "--plot", "--rate"):
+        for flag in ("--signal", "--list", "--volts", "--plot", "--rate", "--save", "--save-interval"):
             assert flag in output
+
+    def test_save_logs_every_sample_by_default(self, tmp_path, fake_nidaqmx):
+        rig = init_rig(tmp_path / "rig")
+        fake_nidaqmx.voltages = {"ai0": 2.5}
+        out = tmp_path / "log.csv"
+        result = self.run_preview(
+            rig, "-s", "inlet_pressure", "-n", "5", "--rate", "50", "--save", str(out)
+        )
+        assert result.exit_code == 0, result.output
+        assert "5 row(s) saved" in strip_ansi(result.output)
+        lines = out.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 1 + 5
+        assert "inlet_pressure [" in lines[0]
+        # Saving a log is still not a measurement: no run directory appears.
+        assert not (rig / "runs").exists()
+
+    def test_save_interval_decimates_the_file_not_the_display(self, tmp_path, fake_nidaqmx):
+        rig = init_rig(tmp_path / "rig")
+        fake_nidaqmx.voltages = {"ai0": 2.5}
+        out = tmp_path / "log.csv"
+        result = self.run_preview(
+            rig, "-s", "inlet_pressure", "-n", "5", "--rate", "50",
+            "--save", str(out), "--save-interval", "3600",
+        )
+        assert result.exit_code == 0, result.output
+        output = strip_ansi(result.output)
+        assert "5 sample(s) previewed" in output
+        assert "1 row(s) saved" in output
+        assert len(out.read_text(encoding="utf-8").splitlines()) == 2
+
+    def test_an_existing_save_file_is_refused_before_any_hardware(
+        self, tmp_path, fake_nidaqmx
+    ):
+        rig = init_rig(tmp_path / "rig")
+        out = tmp_path / "log.csv"
+        out.write_text("keep me", encoding="utf-8")
+        before = len(fake_nidaqmx.instances)
+        result = self.run_preview(rig, "-s", "inlet_pressure", "-n", "1", "--save", str(out))
+        assert result.exit_code == 1
+        assert "already exists" in strip_ansi(result.output)
+        assert out.read_text(encoding="utf-8") == "keep me"
+        assert len(fake_nidaqmx.instances) == before
+
+    def test_a_missing_save_directory_is_refused(self, tmp_path, fake_nidaqmx):
+        rig = init_rig(tmp_path / "rig")
+        result = self.run_preview(
+            rig, "-s", "inlet_pressure", "-n", "1", "--save", str(tmp_path / "no" / "log.csv")
+        )
+        assert result.exit_code == 1
+        assert "does not exist" in strip_ansi(result.output)
+
+    def test_save_interval_needs_save(self, tmp_path, fake_nidaqmx):
+        rig = init_rig(tmp_path / "rig")
+        result = self.run_preview(rig, "-s", "inlet_pressure", "-n", "1", "--save-interval", "5")
+        assert result.exit_code == 1
+        assert "--save" in strip_ansi(result.output)
+
+    @pytest.mark.parametrize("bad", ["0", "-1"])
+    def test_a_non_positive_save_interval_is_refused(self, tmp_path, fake_nidaqmx, bad):
+        rig = init_rig(tmp_path / "rig")
+        out = tmp_path / "log.csv"
+        result = self.run_preview(
+            rig, "-s", "inlet_pressure", "-n", "1",
+            "--save", str(out), f"--save-interval={bad}",
+        )
+        assert result.exit_code == 1
+        assert "positive" in strip_ansi(result.output)
+        assert not out.exists()

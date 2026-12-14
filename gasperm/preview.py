@@ -4,7 +4,10 @@ This is a **diagnostic view, not a measurement**. Nothing here computes a
 permeability, opens a run directory, writes a CSV or consults CoolProp. It
 reads the channels you ask for, applies their configured calibration, and
 shows the result -- on the console and, with ``--plot``, on a stacked live
-window. When the command ends, nothing has been stored.
+window. When the command ends, nothing has been stored -- unless ``--save`` was
+passed, which logs the same readings to one plain CSV at an interval of its own
+(:class:`PreviewRecorder`). Even then there is no run directory, no sidecar and
+no derived quantity: it is the console's numbers in a file, nothing more.
 
 That restraint is the feature. The question preview answers is "is this
 transducer reading what I think it is, and how noisy is it right now" --
@@ -27,14 +30,19 @@ Three consequences of that, all deliberate:
   time. An operator leaves a preview running for an hour while chasing a
   wiring fault, and a loop that kept every sample would grow without bound for
   no purpose -- there is no summary at the end to need them.
+  The recorder keeps nothing either: each row goes straight to disk.
 """
 
 from __future__ import annotations
 
+import csv
 import logging
+import math
 import signal
 import time
+from datetime import datetime
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Callable, Iterable, Mapping, Sequence
 
 from gasperm import units
@@ -50,6 +58,7 @@ __all__ = [
     "PreviewSample",
     "PreviewLoop",
     "ConsoleThrottle",
+    "PreviewRecorder",
     "available_signals",
     "default_selection",
     "pulse_transducer_pair",
@@ -751,6 +760,110 @@ class ConsoleThrottle:
             return False
         self._last = now
         return True
+
+
+class PreviewRecorder:
+    """Logs previewed samples to a CSV, at an interval independent of the DAQ's.
+
+    The loop samples at ``--rate`` so the plot and the console see the real
+    signal; a log of an hour-long check wants one row every few seconds. This
+    decimates: a row is the *instantaneous* sample that falls on each slot --
+    not an average, which would hide exactly the spikes a signal check exists
+    to find.
+
+    Slots are a fixed grid (``0, I, 2I, ...`` of elapsed time), and a stall that
+    skips several slots yields one row, not a burst of catch-up rows. The file
+    is created exclusively (``"x"``): an existing file is never overwritten.
+    Every row is flushed, since rows are rare and a crash must not lose the log.
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        signals: Sequence[PreviewSignal],
+        interval_s: float | None = None,
+    ) -> None:
+        """Args:
+        path: File to create.
+        signals: What is being previewed, in column order.
+        interval_s: Seconds between rows; ``None`` records every sample.
+        """
+        if interval_s is not None and interval_s <= 0.0:
+            raise ValueError(f"interval_s must be positive, got {interval_s}")
+        self.path = Path(path)
+        self.signals = list(signals)
+        self.interval_s = interval_s
+        self.rows_written = 0
+        self._handle = None
+        self._writer: csv.writer | None = None
+        self._next_due = 0.0
+
+    @staticmethod
+    def _has_raw_column(signal_: PreviewSignal) -> bool:
+        """Whether a raw value adds anything to the calibrated one.
+
+        A differential has no single raw value, an uncalibrated channel *is*
+        its raw value, and the probe's raw reading is already in degC.
+        """
+        return not (signal_.is_differential or signal_.raw_only or signal_.from_probe)
+
+    def columns(self) -> list[str]:
+        """Header: units in every heading, so a file never needs its config."""
+        names = ["timestamp", "elapsed_s"]
+        for signal_ in self.signals:
+            names.append(f"{signal_.key} [{signal_.unit}]")
+            if self._has_raw_column(signal_):
+                names.append(f"{signal_.key} raw [V]")
+        return names
+
+    def open(self) -> PreviewRecorder:
+        """Create the file and write the header. Raises ``OSError`` if it exists."""
+        self._handle = open(self.path, "x", newline="", encoding="utf-8")  # noqa: SIM115 - closed by close()
+        self._writer = csv.writer(self._handle)
+        self._writer.writerow(self.columns())
+        self._handle.flush()
+        return self
+
+    @staticmethod
+    def _cell(value: float | None) -> str:
+        # An empty cell, never '--' or 'nan', which would turn a numeric column
+        # into text for whatever reads the file.
+        if value is None or not math.isfinite(value):
+            return ""
+        return f"{value:.10g}"
+
+    def offer(self, sample: PreviewSample) -> bool:
+        """Write ``sample`` if it falls on a slot. Returns whether a row was written."""
+        if self._writer is None or self._handle is None:
+            raise RuntimeError("PreviewRecorder.open() has not been called")
+        if self.interval_s is not None and sample.elapsed_s < self._next_due:
+            return False
+
+        row = [
+            datetime.now().astimezone().isoformat(timespec="milliseconds"),
+            f"{sample.elapsed_s:.3f}",
+        ]
+        for signal_ in self.signals:
+            row.append(self._cell(sample.values.get(signal_.key)))
+            if self._has_raw_column(signal_):
+                row.append(self._cell(sample.raw.get(signal_.key)))
+        self._writer.writerow(row)
+        self._handle.flush()
+        self.rows_written += 1
+
+        if self.interval_s is not None:
+            # The next slot on the grid strictly after this sample. The epsilon
+            # keeps 0.3 / 0.1 == 2.9999999999999996 from re-firing the slot.
+            slot = math.floor(sample.elapsed_s / self.interval_s + 1e-9) + 1
+            self._next_due = slot * self.interval_s - 1e-9 * self.interval_s
+        return True
+
+    def close(self) -> None:
+        """Close the file. Safe to call twice or before ``open``."""
+        if self._handle is not None:
+            self._handle.close()
+            self._handle = None
+            self._writer = None
 
 
 # --------------------------------------------------------------------------
