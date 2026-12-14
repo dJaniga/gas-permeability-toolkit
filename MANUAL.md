@@ -11,6 +11,7 @@ For installation, the command surface and a working example, see
 
 - [Steady state is required, not optional](#steady-state-is-required-not-optional)
 - [Watching it live](#watching-it-live)
+- [Long runs and memory](#long-runs-and-memory)
 - [A supplied downstream pressure](#a-supplied-downstream-pressure)
 - [Choosing a flowmeter](#choosing-a-flowmeter)
 - [The Klinkenberg correction](#the-klinkenberg-correction)
@@ -219,6 +220,32 @@ beside a 100 % external screen makes the virtual rectangles disagree with the
 physical ones, and the window can land short. Making the process DPI-aware would
 fix the coordinates and shrink every plot's text, so it is deliberately not done;
 matching the scaling of the two monitors is the cheaper fix.
+
+## Long runs and memory
+
+A reading is a 28-field record of 1–2 KB, so holding every one of a 14 h
+pulse-decay run at 10 Hz (about 500 000 samples) would cost 0.5–1 GB, growing
+for as long as the run lasts. The CSV already receives every sample as it is
+taken, so `collect` does not keep a second copy: it holds the newest
+`run.max_readings_in_memory` readings (default 20 000) and lets the rest go,
+flushing the file first. Nothing is written to a separate temporary file.
+
+What the whole run needs is small and stays resident: each sample's elapsed
+time and differential (16 bytes), the first reading, and the first and last
+one that produced a permeability. The summary reads back **only the window it
+reports** — the steady plateau, or the pulse-decay fit window — and holds it as
+columns of numbers rather than as full records. A run shorter than the limit
+never touches the file and is summarised exactly as before.
+
+Two things follow. Readings read back from the CSV carry its precision (eight
+significant figures, `elapsed_s` to four decimals), so the stored summary of a
+run that spilled can differ from an all-in-memory one at about one part in
+10⁸ — far inside the 10⁻⁶ that `reprocess --verify` accepts. And the file must
+stay as the writer left it: `collect` checks each row it reads back against the
+elapsed time it recorded and refuses a CSV that has lost or gained a row rather
+than summarise the wrong samples.
+
+---
 
 ## A supplied downstream pressure
 

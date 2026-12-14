@@ -559,6 +559,11 @@ class RunConfig(_Base):
     stop_after_steady_s: float | None = Field(default=None, ge=0.0)
     #: Flush the CSV every N samples so a crash cannot lose the whole run.
     flush_every_n: int = Field(default=20, gt=0)
+    #: Most readings ``collect`` keeps in memory. A reading is 1-2 KB, so a
+    #: 14 h run at 10 Hz would otherwise hold 0.5-1 GB. Older ones are already
+    #: in ``readings.csv`` and are read back from it when the run is summarised;
+    #: the default keeps about two hours at 10 Hz. ``null`` keeps everything.
+    max_readings_in_memory: int | None = Field(default=20_000, ge=100)
 
     @field_validator(
         "atmospheric_pressure_unit",

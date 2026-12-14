@@ -1437,8 +1437,16 @@ def plot_pulse_decay(
     """
     plt = _pyplot(interactive=show)
 
-    times = [r.elapsed_s for r in readings]
-    deltas = [units.from_atm(r.delta_pressure_atm, pressure_unit) for r in readings]
+    from gasperm.reading_log import ReadingLog
+
+    if isinstance(readings, ReadingLog):
+        # The log keeps both series resident, so a run that has spilled most
+        # of its readings to disk is plotted without reading any of them back.
+        times = list(readings.elapsed)
+        deltas = [units.from_atm(d, pressure_unit) for d in readings.deltas]
+    else:
+        times = [r.elapsed_s for r in readings]
+        deltas = [units.from_atm(r.delta_pressure_atm, pressure_unit) for r in readings]
     offset = units.from_atm(result.fitted_offset_atm or 0.0, pressure_unit)
     amplitude = units.from_atm(
         result.pulse_amplitude_atm, pressure_unit
