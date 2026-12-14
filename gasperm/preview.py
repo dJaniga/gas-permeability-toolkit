@@ -35,10 +35,11 @@ Three consequences of that, all deliberate:
 
 from __future__ import annotations
 
+import atexit
 import csv
 import logging
 import math
-import signal
+import os
 import time
 from datetime import datetime
 from dataclasses import dataclass, field, replace
@@ -47,7 +48,8 @@ from typing import Callable, Iterable, Mapping, Sequence
 
 from gasperm import units
 from gasperm.config import GaspermConfig
-from gasperm.hardware.daq import ChannelSpec
+from gasperm.hardware.daq import ChannelSpec, DaqError
+from gasperm.shutdown import install_stop_handlers
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +61,9 @@ __all__ = [
     "PreviewLoop",
     "ConsoleThrottle",
     "PreviewRecorder",
+    "ROTATIONS",
+    "NOTE_COLUMN",
+    "rotated_path",
     "available_signals",
     "default_selection",
     "pulse_transducer_pair",
@@ -762,6 +767,37 @@ class ConsoleThrottle:
         return True
 
 
+ROTATIONS: tuple[str, ...] = ("none", "daily", "weekly")
+
+#: Name of the last column of a ``--save`` file: empty on a data row, and the
+#: text of an event (``daq lost``, ``restart``, ``rotate``) on a row that has no
+#: values. Last, so the columns a script indexes by position do not move.
+NOTE_COLUMN = "note"
+
+
+def rotated_path(base: str | Path, rotate: str, when: datetime) -> Path:
+    """The file a ``--save`` log writes to at ``when``.
+
+    ``pulse.csv`` becomes ``pulse_2026-12-14.csv`` (daily) or ``pulse_2026-W50.csv``
+    (weekly, ISO week), by the local calendar. ``none`` is the path unchanged.
+    """
+    base = Path(base)
+    if rotate == "none":
+        return base
+    if rotate == "daily":
+        tag = when.strftime("%Y-%m-%d")
+    elif rotate == "weekly":
+        iso = when.isocalendar()
+        tag = f"{iso[0]}-W{iso[1]:02d}"
+    else:
+        raise ValueError(f"rotate must be one of {ROTATIONS}, got {rotate!r}")
+    return base.with_name(f"{base.stem}_{tag}{base.suffix}")
+
+
+def _local_now() -> datetime:
+    return datetime.now().astimezone()
+
+
 class PreviewRecorder:
     """Logs previewed samples to a CSV, at an interval independent of the DAQ's.
 
@@ -772,9 +808,29 @@ class PreviewRecorder:
     to find.
 
     Slots are a fixed grid (``0, I, 2I, ...`` of elapsed time), and a stall that
-    skips several slots yields one row, not a burst of catch-up rows. The file
-    is created exclusively (``"x"``): an existing file is never overwritten.
-    Every row is flushed, since rows are rare and a crash must not lose the log.
+    skips several slots yields one row, not a burst of catch-up rows.
+
+    It is built to run for weeks, which shapes four things:
+
+    * **Never overwrites.** A new file is created exclusively (``"x"``). With
+      ``append`` an existing file is continued instead -- but only if its header
+      is exactly what this preview would write, so a changed ``--signal``
+      selection cannot silently put different columns under old headings. A row
+      cut short by a power failure is terminated so the next row does not fuse
+      with it, and a ``restart`` event row marks the seam.
+    * **Durable.** Every row is flushed, and fsynced at most once a second (an
+      fsync per row at 10 Hz would be the dominant cost of the whole preview). A
+      power cut therefore costs about a second, not whatever the OS had cached.
+    * **Rotating.** ``daily`` / ``weekly`` start a new file at each calendar
+      boundary, so one locked or damaged file cannot take the whole log with it.
+      ``elapsed_s`` keeps running across files.
+    * **Honest about gaps.** :meth:`note` writes an event row, so a DAQ outage
+      reads as one in the file rather than as a quiet stretch of nothing.
+
+    ``elapsed_s`` is seconds since the first row of the file's timeline: for a
+    fresh file that is this session's start; for an appended file it continues
+    from the first row already there, so a month plots on one axis across
+    restarts.
     """
 
     def __init__(
@@ -782,21 +838,49 @@ class PreviewRecorder:
         path: str | Path,
         signals: Sequence[PreviewSignal],
         interval_s: float | None = None,
+        *,
+        append: bool = False,
+        rotate: str = "none",
+        clock: Callable[[], datetime] = _local_now,
+        monotonic: Callable[[], float] = time.monotonic,
+        fsync_interval_s: float = 1.0,
     ) -> None:
         """Args:
-        path: File to create.
+        path: File to create (the base name when rotating).
         signals: What is being previewed, in column order.
         interval_s: Seconds between rows; ``None`` records every sample.
+        append: Continue an existing file instead of refusing it.
+        rotate: ``none``, ``daily`` or ``weekly``.
+        clock: Wall clock; injectable so rotation can be tested.
+        monotonic: Clock for fsync throttling; injectable likewise.
+        fsync_interval_s: Minimum seconds between fsyncs.
         """
         if interval_s is not None and interval_s <= 0.0:
             raise ValueError(f"interval_s must be positive, got {interval_s}")
-        self.path = Path(path)
+        if rotate not in ROTATIONS:
+            raise ValueError(f"rotate must be one of {ROTATIONS}, got {rotate!r}")
+        self.base_path = Path(path)
         self.signals = list(signals)
         self.interval_s = interval_s
+        self.append = append
+        self.rotate = rotate
         self.rows_written = 0
+        self.notes_written = 0
+        self.current_path: Path | None = None
+        self._clock = clock
+        self._monotonic = monotonic
+        self._fsync_interval_s = fsync_interval_s
+        self._last_sync: float | None = None
         self._handle = None
-        self._writer: csv.writer | None = None
+        self._writer = None
         self._next_due = 0.0
+        self._elapsed_offset = 0.0
+        self._resume_first_timestamp: datetime | None = None
+
+    @property
+    def path(self) -> Path:
+        """The file being written now (or last written), else the base path."""
+        return self.current_path or self.base_path
 
     @staticmethod
     def _has_raw_column(signal_: PreviewSignal) -> bool:
@@ -814,15 +898,103 @@ class PreviewRecorder:
             names.append(f"{signal_.key} [{signal_.unit}]")
             if self._has_raw_column(signal_):
                 names.append(f"{signal_.key} raw [V]")
+        names.append(NOTE_COLUMN)
         return names
 
-    def open(self) -> PreviewRecorder:
-        """Create the file and write the header. Raises ``OSError`` if it exists."""
-        self._handle = open(self.path, "x", newline="", encoding="utf-8")  # noqa: SIM115 - closed by close()
+    # -- files ------------------------------------------------------------
+
+    def _inspect_existing(self, path: Path) -> tuple[datetime | None, bool]:
+        """Check an existing file's header; return (first row's time, ends mid-row).
+
+        Raises:
+            PreviewError: the header is not what this preview would write.
+        """
+        with open(path, newline="", encoding="utf-8") as handle:
+            reader = csv.reader(handle)
+            header = next(reader, [])
+            first = next(reader, None)
+        expected = self.columns()
+        if header != expected:
+            raise PreviewError(
+                f"{path} has different columns from this preview, so it cannot be "
+                f"continued.\n  file: {', '.join(header)}\n  now:  {', '.join(expected)}\n"
+                "Use the same --signal selection, or save to a new file."
+            )
+        first_timestamp = None
+        if first:
+            try:
+                first_timestamp = datetime.fromisoformat(first[0])
+            except ValueError:
+                first_timestamp = None
+        with open(path, "rb") as raw:
+            raw.seek(-1, 2)
+            ends_mid_row = raw.read(1) not in (b"\n", b"\r")
+        return first_timestamp, ends_mid_row
+
+    def _open_file(self, path: Path, *, allow_existing: bool) -> bool:
+        """Open ``path`` for writing; ``True`` if it continues earlier content."""
+        exists = path.exists()
+        if exists and not allow_existing:
+            raise FileExistsError(f"{path} already exists")
+        resumed = exists and path.stat().st_size > 0
+        ends_mid_row = False
+        self._resume_first_timestamp = None
+        if resumed:
+            self._resume_first_timestamp, ends_mid_row = self._inspect_existing(path)
+        self._handle = open(  # noqa: SIM115 - closed by close()
+            path, "a" if exists else "x", newline="", encoding="utf-8"
+        )
         self._writer = csv.writer(self._handle)
-        self._writer.writerow(self.columns())
+        if ends_mid_row:
+            self._handle.write("\r\n")
+        if not resumed:
+            self._writer.writerow(self.columns())
         self._handle.flush()
+        self.current_path = path
+        return resumed
+
+    def open(self) -> PreviewRecorder:
+        """Create (or, with ``append``, continue) the file and write the header.
+
+        Raises:
+            OSError: the file exists and ``append`` was not given, or cannot be
+                created.
+            PreviewError: ``append`` was given but the header does not match.
+        """
+        now = self._clock()
+        resumed = self._open_file(
+            rotated_path(self.base_path, self.rotate, now), allow_existing=self.append
+        )
+        if resumed:
+            first = self._resume_first_timestamp
+            if first is not None:
+                try:
+                    self._elapsed_offset = max(0.0, (now - first).total_seconds())
+                except TypeError:  # a naive timestamp in the file: no offset to trust
+                    self._elapsed_offset = 0.0
+            self._write_row(now, 0.0, "restart")
+            self.notes_written += 1
+            self._sync()
+        atexit.register(self.close)
         return self
+
+    def _close_file(self) -> None:
+        handle, self._handle, self._writer = self._handle, None, None
+        if handle is None:
+            return
+        try:
+            handle.flush()
+            os.fsync(handle.fileno())
+        except OSError as exc:
+            logger.warning("Could not sync %s on close: %s", self.current_path, exc)
+        handle.close()
+
+    def close(self) -> None:
+        """Sync and close the file. Safe to call twice or before ``open``."""
+        self._close_file()
+        atexit.unregister(self.close)
+
+    # -- rows -------------------------------------------------------------
 
     @staticmethod
     def _cell(value: float | None) -> str:
@@ -832,23 +1004,63 @@ class PreviewRecorder:
             return ""
         return f"{value:.10g}"
 
+    def _sync(self) -> None:
+        os.fsync(self._handle.fileno())
+        self._last_sync = self._monotonic()
+
+    def _write_row(
+        self,
+        when: datetime,
+        elapsed_s: float,
+        note: str = "",
+        sample: PreviewSample | None = None,
+    ) -> None:
+        cells: list[str] = []
+        for signal_ in self.signals:
+            value = sample.values.get(signal_.key) if sample is not None else None
+            cells.append(self._cell(value))
+            if self._has_raw_column(signal_):
+                raw = sample.raw.get(signal_.key) if sample is not None else None
+                cells.append(self._cell(raw))
+        self._writer.writerow(
+            [
+                when.isoformat(timespec="milliseconds"),
+                f"{elapsed_s + self._elapsed_offset:.3f}",
+                *cells,
+                note,
+            ]
+        )
+        self._handle.flush()
+        if (
+            self._last_sync is None
+            or self._monotonic() - self._last_sync >= self._fsync_interval_s
+        ):
+            self._sync()
+
+    def _rotate_if_due(self, now: datetime, elapsed_s: float) -> None:
+        if self.rotate == "none":
+            return
+        target = rotated_path(self.base_path, self.rotate, now)
+        if target == self.current_path:
+            return
+        self._close_file()
+        # A file that already exists for the new period (a restart, or a hand-made
+        # one) is continued rather than treated as an error in the middle of a run.
+        self._open_file(target, allow_existing=True)
+        self._write_row(now, elapsed_s, "rotate")
+        self.notes_written += 1
+        self._sync()
+
     def offer(self, sample: PreviewSample) -> bool:
         """Write ``sample`` if it falls on a slot. Returns whether a row was written."""
         if self._writer is None or self._handle is None:
             raise RuntimeError("PreviewRecorder.open() has not been called")
+        now = self._clock()
+        self._rotate_if_due(now, sample.elapsed_s)
         if self.interval_s is not None and sample.elapsed_s < self._next_due:
             return False
 
-        row = [
-            datetime.now().astimezone().isoformat(timespec="milliseconds"),
-            f"{sample.elapsed_s:.3f}",
-        ]
-        for signal_ in self.signals:
-            row.append(self._cell(sample.values.get(signal_.key)))
-            if self._has_raw_column(signal_):
-                row.append(self._cell(sample.raw.get(signal_.key)))
-        self._writer.writerow(row)
-        self._handle.flush()
+        self._write_row(now, sample.elapsed_s, sample=sample)
         self.rows_written += 1
 
         if self.interval_s is not None:
@@ -858,12 +1070,13 @@ class PreviewRecorder:
             self._next_due = slot * self.interval_s - 1e-9 * self.interval_s
         return True
 
-    def close(self) -> None:
-        """Close the file. Safe to call twice or before ``open``."""
-        if self._handle is not None:
-            self._handle.close()
-            self._handle = None
-            self._writer = None
+    def note(self, text: str, elapsed_s: float) -> None:
+        """Write an event row (no values), so a gap in the data explains itself."""
+        if self._writer is None or self._handle is None:
+            raise RuntimeError("PreviewRecorder.open() has not been called")
+        self._write_row(self._clock(), elapsed_s, text)
+        self.notes_written += 1
+        self._sync()
 
 
 # --------------------------------------------------------------------------
@@ -908,6 +1121,9 @@ class PreviewLoop:
         duration_s: float | None = None,
         max_samples: int | None = None,
         on_sample: Callable[[PreviewSample], None] | None = None,
+        reopen: Callable[[], object] | None = None,
+        max_outage_s: float | None = None,
+        on_event: Callable[[str, float], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -922,9 +1138,19 @@ class PreviewLoop:
         max_samples: Stop after this many samples.
         on_sample: Called with each sample; exceptions in it are logged, never
             propagated -- a display fault must not end the preview.
+        reopen: Builds a fresh, open analog source. When given, a failed DAQ
+            read is an *outage* to wait out -- the source is closed and reopened
+            with backoff -- instead of the end of the run. ``None`` keeps the
+            old behaviour: the first ``DaqError`` propagates.
+        max_outage_s: Give up (re-raise the last ``DaqError``) once an outage has
+            lasted this long. ``None`` never gives up.
+        on_event: Called with ``(text, elapsed_s)`` when the DAQ is lost and
+            restored; failures in it are logged, never propagated.
         """
         if rate_hz <= 0.0:
             raise ValueError(f"rate_hz must be positive, got {rate_hz}")
+        if max_outage_s is not None and max_outage_s <= 0.0:
+            raise ValueError(f"max_outage_s must be positive, got {max_outage_s}")
         self.signals = list(signals)
         self.analog_source = analog_source
         self.temperature_source = temperature_source
@@ -932,6 +1158,9 @@ class PreviewLoop:
         self.duration_s = duration_s
         self.max_samples = max_samples
         self.on_sample = on_sample
+        self.reopen = reopen
+        self.max_outage_s = max_outage_s
+        self.on_event = on_event
         self._clock = clock
         self._sleep = sleep
 
@@ -1003,24 +1232,37 @@ class PreviewLoop:
     def run(self, *, install_signal_handler: bool = True) -> int:
         """Sample until stopped. Returns how many samples were taken."""
         interval_s = 1.0 / self.rate_hz
-        previous_handler = None
+        restore_handlers = None
         if install_signal_handler:
-            previous_handler = self._install_sigint()
+            restore_handlers = install_stop_handlers(self._on_stop_signal)
 
         start = self._clock()
+        # Where the sampling grid is anchored. Separate from `start`, which is
+        # what `elapsed` counts from: after an outage the grid moves to "now" so
+        # the loop does not sprint through every slot it missed, while `elapsed`
+        # keeps telling the truth.
+        pace_origin = start
         index = 0
         try:
             while not self._stop_requested:
                 if self.max_samples is not None and index >= self.max_samples:
                     self._stop_reason = f"reached {self.max_samples} samples"
                     break
-                target = start + index * interval_s
+                target = pace_origin + index * interval_s
                 elapsed = self._clock() - start
                 if self.duration_s is not None and elapsed >= self.duration_s:
                     self._stop_reason = f"reached {self.duration_s:g} s"
                     break
 
-                sample = self.sample_once(index, elapsed)
+                try:
+                    sample = self.sample_once(index, elapsed)
+                except DaqError as exc:
+                    if self.reopen is None:
+                        raise
+                    # Resumes, or returns with a stop/duration to be noticed above.
+                    if self._recover(exc, start):
+                        pace_origin = self._clock() - index * interval_s
+                    continue
                 self._emit(sample)
                 index += 1
 
@@ -1028,10 +1270,88 @@ class PreviewLoop:
                 if remaining > 0:
                     self._sleep(remaining)
         finally:
-            if previous_handler is not None:
-                signal.signal(signal.SIGINT, previous_handler)
+            if restore_handlers is not None:
+                restore_handlers()
             self.close()
         return self.sample_count
+
+    # -- outage recovery --------------------------------------------------
+
+    #: Longest wait between attempts to reopen the DAQ.
+    MAX_BACKOFF_S = 30.0
+
+    def _recover(self, first_error: DaqError, start: float) -> bool:
+        """Wait out a DAQ outage. ``True`` when sampling can resume.
+
+        Returns ``False`` when a stop was requested or the duration ran out
+        while waiting; the caller's loop then ends on its own checks. Raises the
+        last ``DaqError`` once ``max_outage_s`` is exceeded.
+        """
+        lost_at = self._clock()
+        self._event(f"daq lost: {_first_line(first_error)}", lost_at - start)
+        self._close_analog()
+        last: DaqError = first_error
+        delay = 1.0
+        while not self._stop_requested:
+            now = self._clock()
+            if self.duration_s is not None and now - start >= self.duration_s:
+                return False
+            if self.max_outage_s is not None and now - lost_at >= self.max_outage_s:
+                self._event(
+                    f"daq not recovered after {now - lost_at:.0f} s; giving up", now - start
+                )
+                raise last
+            self._interruptible_sleep(delay)
+            delay = min(delay * 2.0, self.MAX_BACKOFF_S)
+            if self._stop_requested:
+                break
+            source = None
+            try:
+                source = self.reopen()
+                # A task can open and still be unreadable; prove it before resuming.
+                source.read()
+            except DaqError as exc:
+                last = exc
+                if source is not None:
+                    try:
+                        source.close()
+                    except Exception as close_exc:  # noqa: BLE001
+                        logger.warning("Error closing a failed DAQ task: %s", close_exc)
+                continue
+            self.analog_source = source
+            now = self._clock()
+            self._event(f"daq restored after {now - lost_at:.0f} s", now - start)
+            return True
+        return False
+
+    def _close_analog(self) -> None:
+        source, self.analog_source = self.analog_source, None
+        if source is None:
+            return
+        try:
+            source.close()
+        except Exception as exc:  # noqa: BLE001 - it is already failing
+            logger.warning("Error closing the failed analog source: %s", exc)
+
+    def _interruptible_sleep(self, seconds: float) -> None:
+        """Sleep in short slices so a stop request is honoured within half a second."""
+        remaining = seconds
+        while remaining > 0 and not self._stop_requested:
+            step = min(0.5, remaining)
+            self._sleep(step)
+            remaining -= step
+
+    def _event(self, text: str, elapsed_s: float) -> None:
+        logger.warning("%s", text)
+        if self.on_event is None:
+            return
+        try:
+            self.on_event(text, elapsed_s)
+        except Exception as exc:  # noqa: BLE001 - reporting must never kill the loop
+            logger.warning("Preview event handler failed: %s", exc)
+
+    def _on_stop_signal(self, signum, frame) -> None:  # noqa: ANN001, ARG002
+        self.request_stop("interrupted")
 
     def _emit(self, sample: PreviewSample) -> None:
         if self.on_sample is None:
@@ -1040,16 +1360,6 @@ class PreviewLoop:
             self.on_sample(sample)
         except Exception as exc:  # noqa: BLE001 - display must never kill the loop
             logger.warning("Preview handler failed at sample %d: %s", sample.index, exc)
-
-    def _install_sigint(self):
-        def handler(signum, frame):  # noqa: ANN001, ARG001
-            self.request_stop("interrupted")
-
-        try:
-            return signal.signal(signal.SIGINT, handler)
-        except ValueError:
-            # Not on the main thread; request_stop() still works.
-            return None
 
     def close(self) -> None:
         """Close both sources, reporting but not re-raising failures."""
@@ -1063,6 +1373,12 @@ class PreviewLoop:
                 source.close()
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Error closing the %s: %s", name, exc)
+
+
+def _first_line(exc: BaseException, limit: int = 200) -> str:
+    """An exception's message squeezed onto one short line, for an event row."""
+    lines = str(exc).splitlines()
+    return (lines[0] if lines else type(exc).__name__)[:limit]
 
 
 def preview_color(index: int) -> str:

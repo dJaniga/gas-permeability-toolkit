@@ -892,7 +892,33 @@ separate raw column. A missing value is an empty cell. The file is created
 exclusively: an existing one is refused, before any hardware is opened. It is a log
 of a signal check, not a run: no run directory, no sidecar, nothing derived, and
 `klinkenberg`, `summarize` and the rest never see it. A failed write stops the
-preview with exit code 1 rather than carrying on unrecorded.
+preview with exit code 1 rather than carrying on unrecorded. The last column, `note`,
+is empty on data rows and holds an event (`daq lost`, `restart`, `rotate`) on rows without values.
+
+**Long unattended logs.** For a log left running for days or weeks, use
+`--save-rotate daily` (or `weekly`), always with `--save-interval`: at the default of
+every sample, 10 Hz is about 3 GB a month, against about 50 MB at one row per 5 s.
+
+- *A DAQ that stops answering* (a USB glitch, an unplug) is retried instead of ending
+  the log, **when `--save` is given** — a plain preview still stops at the first failed
+  read. The task is closed and reopened with a growing delay (1 s up to 30 s), and the
+  file gets a `daq lost: …` row and, later, a `daq restored after N s` row in the
+  `note` column, so a gap explains itself. `--max-outage` (default one hour; `0` =
+  never) is how long to keep trying before exiting with code 1.
+- *A restart* (reboot, Windows update, closed window) is continued with `--append`:
+  the existing file's columns must match this preview's exactly, or it is refused
+  untouched; a `restart` row marks the seam, and `elapsed_s` carries on from the
+  file's first row so a month plots on one axis. A row cut short by a power failure
+  is left as found and the next row starts on its own line.
+- *Rotation* starts a new file at each local day or ISO week, with its own header and
+  a `rotate` row, so one locked or damaged file cannot take the whole log with it.
+- *Durability*: every row is flushed and fsynced at most once a second, so a power
+  cut loses about a second. Ctrl+C, SIGTERM, Ctrl+Break and closing the console
+  window all stop cleanly and close the file.
+
+None of that keeps the PC awake: disable sleep, and keep Windows Update from
+rebooting the rig, or the log will have gaps (marked, but gaps). Use a UPS if
+the power is unreliable.
 
 The temperature probe is opened **only** if `temperature` is among the selected
 signals. Asked for explicitly and failing is fatal; merely part of the default
