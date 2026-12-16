@@ -22,10 +22,12 @@ from typer.testing import CliRunner  # noqa: E402
 from gasperm import units  # noqa: E402
 from gasperm.cli import app  # noqa: E402
 from gasperm.config import ConfigError, GaspermConfig, load_bench_config  # noqa: E402
+from gasperm.hardware.daq import DaqError  # noqa: E402
 from gasperm.preview import (  # noqa: E402
     ConsoleThrottle,
     PreviewError,
     PreviewLoop,
+    PreviewRecorder,
     PreviewSample,
     available_signals,
     default_selection,
@@ -33,6 +35,7 @@ from gasperm.preview import (  # noqa: E402
     preview_channel_specs,
     preview_header,
     resolve_signals,
+    rotated_path,
 )
 
 runner = CliRunner()
@@ -769,6 +772,338 @@ class TestPreviewPlot:
         plot.close()
 
 
+class TestRecorder:
+    """The ``--save`` file: decimated, instantaneous, never overwriting."""
+
+    def make(self, tmp_path, keys=("inlet_pressure",), interval_s=None):
+        config = GaspermConfig()
+        signals = resolve_signals(config, list(keys))
+        return PreviewRecorder(tmp_path / "log.csv", signals, interval_s).open()
+
+    @staticmethod
+    def rows(recorder):
+        import csv
+
+        recorder.close()
+        with open(recorder.path, newline="", encoding="utf-8") as handle:
+            return list(csv.DictReader(handle))
+
+    @staticmethod
+    def sample(elapsed, **values):
+        return PreviewSample(
+            index=0, elapsed_s=elapsed, values=values, raw={k: v / 100 for k, v in values.items()}
+        )
+
+    def test_every_sample_is_written_without_an_interval(self, tmp_path):
+        recorder = self.make(tmp_path)
+        for i in range(5):
+            recorder.offer(self.sample(i * 0.1, inlet_pressure=100.0 + i))
+        assert recorder.rows_written == 5
+
+    def test_an_interval_keeps_one_instantaneous_sample_per_slot(self, tmp_path):
+        recorder = self.make(tmp_path, interval_s=1.0)
+        for i in range(31):  # 3 s of a 10 Hz signal
+            recorder.offer(self.sample(i * 0.1, inlet_pressure=float(i)))
+        rows = self.rows(recorder)
+        # Slots at 0, 1, 2 and 3 s -- and the value is that sample's own, not a mean.
+        assert [float(r["elapsed_s"]) for r in rows] == pytest.approx([0.0, 1.0, 2.0, 3.0])
+        assert [float(r["inlet_pressure [kPa]"]) for r in rows] == [0.0, 10.0, 20.0, 30.0]
+
+    def test_a_stall_gives_one_row_not_a_burst(self, tmp_path):
+        recorder = self.make(tmp_path, interval_s=1.0)
+        recorder.offer(self.sample(0.0, inlet_pressure=1.0))
+        assert recorder.offer(self.sample(5.3, inlet_pressure=2.0))
+        assert not recorder.offer(self.sample(5.4, inlet_pressure=3.0))
+        assert recorder.offer(self.sample(6.0, inlet_pressure=4.0))
+        assert recorder.rows_written == 3
+
+    def test_the_header_carries_units_and_both_values(self, tmp_path):
+        recorder = self.make(tmp_path, keys=("inlet_pressure",))
+        recorder.offer(self.sample(0.0, inlet_pressure=250.0))
+        rows = self.rows(recorder)
+        assert list(rows[0]) == [
+            "timestamp", "elapsed_s", "inlet_pressure [kPa]", "inlet_pressure raw [V]", "note",
+        ]
+        assert float(rows[0]["inlet_pressure [kPa]"]) == 250.0
+        assert float(rows[0]["inlet_pressure raw [V]"]) == 2.5
+
+    def test_a_differential_and_the_probe_have_no_raw_column(self, tmp_path):
+        recorder = self.make(tmp_path, keys=("pulse_dp", "temperature"))
+        columns = recorder.columns()
+        assert not any("raw" in c for c in columns)
+        assert any(c.startswith("pulse_dp [") for c in columns)
+
+    def test_a_missing_value_is_an_empty_cell(self, tmp_path):
+        recorder = self.make(tmp_path, keys=("inlet_pressure", "temperature"))
+        recorder.offer(self.sample(0.0, inlet_pressure=1.0))  # probe gave nothing
+        row = self.rows(recorder)[0]
+        assert row["temperature [C]"] == ""
+
+    def test_an_existing_file_is_never_overwritten(self, tmp_path):
+        (tmp_path / "log.csv").write_text("precious", encoding="utf-8")
+        signals = resolve_signals(GaspermConfig(), ["inlet_pressure"])
+        with pytest.raises(FileExistsError):
+            PreviewRecorder(tmp_path / "log.csv", signals).open()
+        assert (tmp_path / "log.csv").read_text(encoding="utf-8") == "precious"
+
+    def test_a_non_positive_interval_is_refused(self, tmp_path):
+        signals = resolve_signals(GaspermConfig(), ["inlet_pressure"])
+        with pytest.raises(ValueError):
+            PreviewRecorder(tmp_path / "x.csv", signals, 0.0)
+
+
+class _Wall:
+    """A settable wall clock for recorder tests."""
+
+    def __init__(self, when) -> None:
+        self.when = when
+
+    def __call__(self):
+        return self.when
+
+    def advance(self, seconds: float) -> None:
+        from datetime import timedelta
+
+        self.when = self.when + timedelta(seconds=seconds)
+
+
+def _t0():
+    from datetime import datetime, timezone
+
+    return datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
+
+
+class TestRecorderForLongRuns:
+    """What a log left running for weeks needs beyond writing rows."""
+
+    def make(self, path, wall, *, keys=("inlet_pressure",), **kwargs):
+        signals = resolve_signals(GaspermConfig(), list(keys))
+        return PreviewRecorder(path, signals, clock=wall, **kwargs).open()
+
+    @staticmethod
+    def read(path):
+        import csv
+
+        with open(path, newline="", encoding="utf-8") as handle:
+            return list(csv.DictReader(handle))
+
+    @staticmethod
+    def sample(elapsed, value=1.0):
+        return PreviewSample(0, elapsed, {"inlet_pressure": value}, {"inlet_pressure": 0.01})
+
+    # -- append -----------------------------------------------------------
+
+    def test_append_continues_the_file_and_its_timeline(self, tmp_path):
+        path = tmp_path / "log.csv"
+        wall = _Wall(_t0())
+        first = self.make(path, wall)
+        first.offer(self.sample(0.0))
+        wall.advance(5)
+        first.offer(self.sample(5.0))
+        first.close()
+
+        wall.advance(95)  # the PC was off for a while: 100 s since the first row
+        second = self.make(path, wall, append=True)
+        second.offer(self.sample(0.0))
+        wall.advance(2)
+        second.offer(self.sample(2.0))
+        second.close()
+
+        rows = self.read(path)
+        assert [r["note"] for r in rows] == ["", "", "restart", "", ""]
+        assert [float(r["elapsed_s"]) for r in rows] == pytest.approx(
+            [0.0, 5.0, 100.0, 100.0, 102.0]
+        )
+        # Only data rows count as rows saved.
+        assert second.rows_written == 2 and second.notes_written == 1
+
+    def test_append_creates_a_missing_file(self, tmp_path):
+        path = tmp_path / "log.csv"
+        recorder = self.make(path, _Wall(_t0()), append=True)
+        recorder.offer(self.sample(0.0))
+        recorder.close()
+        assert [r["note"] for r in self.read(path)] == [""]
+
+    def test_append_refuses_different_columns_and_leaves_the_file_alone(self, tmp_path):
+        path = tmp_path / "log.csv"
+        first = self.make(path, _Wall(_t0()))
+        first.offer(self.sample(0.0))
+        first.close()
+        before = path.read_bytes()
+        with pytest.raises(PreviewError, match="different columns"):
+            self.make(path, _Wall(_t0()), keys=("inlet_pressure", "outlet_pressure"), append=True)
+        assert path.read_bytes() == before
+
+    def test_a_row_cut_short_by_a_power_failure_does_not_fuse_with_the_next(self, tmp_path):
+        path = tmp_path / "log.csv"
+        first = self.make(path, _Wall(_t0()))
+        first.offer(self.sample(0.0))
+        first.close()
+        with open(path, "a", encoding="utf-8", newline="") as handle:
+            handle.write("2026-12-14T12:00:05.000+00:00,5.0,12")  # no newline: cut off
+        second = self.make(path, _Wall(_t0()), append=True)
+        second.close()
+        lines = path.read_text(encoding="utf-8").splitlines()
+        assert lines[-2] == "2026-12-14T12:00:05.000+00:00,5.0,12"  # left as it was found
+        assert lines[-1].startswith("2026-12-14T") and lines[-1].endswith("restart")
+
+    def test_without_append_an_existing_file_is_still_refused(self, tmp_path):
+        path = tmp_path / "log.csv"
+        self.make(path, _Wall(_t0())).close()
+        with pytest.raises(FileExistsError):
+            self.make(path, _Wall(_t0()))
+
+    # -- notes ------------------------------------------------------------
+
+    def test_a_note_is_a_row_with_text_and_no_values(self, tmp_path):
+        path = tmp_path / "log.csv"
+        recorder = self.make(path, _Wall(_t0()))
+        recorder.offer(self.sample(0.0, 7.0))
+        recorder.note("daq lost: usb unplugged", 30.0)
+        recorder.close()
+        rows = self.read(path)
+        assert rows[1]["note"] == "daq lost: usb unplugged"
+        assert rows[1]["inlet_pressure [kPa]"] == "" and rows[1]["inlet_pressure raw [V]"] == ""
+        assert float(rows[1]["elapsed_s"]) == 30.0
+        assert recorder.rows_written == 1
+
+    # -- rotation ---------------------------------------------------------
+
+    def test_daily_rotation_starts_a_new_file_at_midnight(self, tmp_path):
+        from datetime import datetime, timezone
+
+        wall = _Wall(datetime(2026, 12, 14, 23, 59, 58, tzinfo=timezone.utc))
+        recorder = self.make(tmp_path / "log.csv", wall, rotate="daily")
+        recorder.offer(self.sample(0.0))
+        wall.advance(3)  # 00:00:01 on the 15th
+        recorder.offer(self.sample(3.0))
+        recorder.close()
+
+        assert sorted(f.name for f in tmp_path.iterdir()) == [
+            "log_2026-12-14.csv", "log_2026-12-15.csv",
+        ]
+        second = self.read(tmp_path / "log_2026-12-15.csv")
+        assert [r["note"] for r in second] == ["rotate", ""]
+        # The new file has its own header, and the timeline keeps running.
+        assert float(second[1]["elapsed_s"]) == 3.0
+
+    def test_rotation_names(self):
+        from datetime import datetime, timezone
+
+        day = datetime(2026, 12, 14, tzinfo=timezone.utc)
+        assert rotated_path("a/log.csv", "none", day).as_posix() == "a/log.csv"
+        assert rotated_path("a/log.csv", "daily", day).name == "log_2026-12-14.csv"
+        # 1 Jan 2027 belongs to ISO week 53 of *2026* -- the ISO year, not the calendar one.
+        new_year = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        assert rotated_path("log.csv", "weekly", new_year).name == "log_2026-W53.csv"
+
+    def test_an_unknown_rotation_is_refused(self, tmp_path):
+        signals = resolve_signals(GaspermConfig(), ["inlet_pressure"])
+        with pytest.raises(ValueError):
+            PreviewRecorder(tmp_path / "x.csv", signals, rotate="hourly")
+
+    # -- durability -------------------------------------------------------
+
+    def test_fsync_is_throttled_not_per_row(self, tmp_path, monkeypatch):
+        import os
+
+        calls = []
+        monkeypatch.setattr(os, "fsync", lambda fd: calls.append(fd))
+        mono = {"now": 0.0}
+        signals = resolve_signals(GaspermConfig(), ["inlet_pressure"])
+        recorder = PreviewRecorder(
+            tmp_path / "log.csv", signals, clock=_Wall(_t0()),
+            monotonic=lambda: mono["now"], fsync_interval_s=1.0,
+        ).open()
+        for i in range(20):  # 20 rows inside one second
+            recorder.offer(self.sample(i * 0.01))
+        assert len(calls) == 1
+        mono["now"] = 1.5
+        recorder.offer(self.sample(1.5))
+        assert len(calls) == 2
+        recorder.close()
+        assert len(calls) == 3  # and a final one on close
+
+
+class TestLoopOutage:
+    """A DAQ that stops answering is an outage to wait out, not the end of a log."""
+
+    def make(self, first, reopen, **kwargs):
+        clock = _Clock()
+        signals = resolve_signals(GaspermConfig(), ["inlet_pressure"])
+        events = []
+        seen = []
+        loop = PreviewLoop(
+            signals, first, rate_hz=10.0, clock=clock, sleep=clock.sleep,
+            reopen=reopen, on_event=lambda text, t: events.append((text, t)),
+            on_sample=seen.append, **kwargs,
+        )
+        return loop, events, seen
+
+    def test_it_reopens_and_carries_on(self, fake_analog_source):
+        first = fake_analog_source({"ai0": 2.5})
+        first.fail_after = 3
+        attempts = []
+
+        def reopen():
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise DaqError("still gone")
+            return fake_analog_source({"ai0": 2.5})
+
+        loop, events, seen = self.make(first, reopen, max_samples=8)
+        assert loop.run(install_signal_handler=False) == 8
+        assert first.closed
+        assert [e[0].split(":")[0].split(" after")[0] for e in events] == [
+            "daq lost", "daq restored",
+        ]
+        assert "usb" not in events[0][0] and "simulated DAQ unplug" in events[0][0]
+        # Indices are continuous and elapsed time kept running through the outage...
+        assert [x.index for x in seen] == list(range(8))
+        assert seen[3].elapsed_s - seen[2].elapsed_s >= 3.0
+        # ...and the loop did not sprint through the slots it missed afterwards.
+        gaps = [b.elapsed_s - a.elapsed_s for a, b in zip(seen[3:], seen[4:])]
+        assert gaps == pytest.approx([0.1] * len(gaps))
+
+    def test_it_gives_up_after_the_maximum_outage(self, fake_analog_source):
+        first = fake_analog_source({"ai0": 2.5})
+        first.fail_after = 1
+
+        def reopen():
+            raise DaqError("never comes back")
+
+        loop, events, _ = self.make(first, reopen, max_outage_s=5.0, max_samples=100)
+        with pytest.raises(DaqError, match="never comes back"):
+            loop.run(install_signal_handler=False)
+        assert any("giving up" in text for text, _ in events)
+
+    def test_a_task_that_opens_but_cannot_read_is_closed_and_retried(self, fake_analog_source):
+        first = fake_analog_source({"ai0": 2.5})
+        first.fail_after = 1
+        broken = fake_analog_source({"ai0": 2.5})
+        broken.fail_after = 0
+        sources = iter([broken, fake_analog_source({"ai0": 2.5})])
+        loop, events, _ = self.make(first, lambda: next(sources), max_samples=4)
+        assert loop.run(install_signal_handler=False) == 4
+        assert broken.closed
+
+    def test_a_stop_request_ends_an_outage(self, fake_analog_source):
+        first = fake_analog_source({"ai0": 2.5})
+        first.fail_after = 1
+        loop, events, _ = self.make(first, lambda: (_ for _ in ()).throw(DaqError("down")))
+        original = loop.on_event
+        loop.on_event = lambda text, t: (original(text, t), loop.request_stop("interrupted"))
+        assert loop.run(install_signal_handler=False) == 1
+        assert loop.stop_reason == "interrupted"
+
+    def test_without_reopen_the_first_error_still_ends_the_run(self, fake_analog_source):
+        first = fake_analog_source({"ai0": 2.5})
+        first.fail_after = 2
+        loop, _, _ = self.make(first, None, max_samples=10)
+        with pytest.raises(DaqError):
+            loop.run(install_signal_handler=False)
+
+
 class TestBenchConfig:
     """Preview describes a rig, so it must load without a plug."""
 
@@ -1037,5 +1372,138 @@ class TestPreviewCommand:
     def test_the_flags_are_documented_in_help(self):
         result = runner.invoke(app, ["preview", "--help"], env={"COLUMNS": "200"})
         output = strip_ansi(result.output)
-        for flag in ("--signal", "--list", "--volts", "--plot", "--rate"):
+        for flag in ("--signal", "--list", "--volts", "--plot", "--rate", "--save", "--save-interval"):
             assert flag in output
+
+    def test_save_logs_every_sample_by_default(self, tmp_path, fake_nidaqmx):
+        rig = init_rig(tmp_path / "rig")
+        fake_nidaqmx.voltages = {"ai0": 2.5}
+        out = tmp_path / "log.csv"
+        result = self.run_preview(
+            rig, "-s", "inlet_pressure", "-n", "5", "--rate", "50", "--save", str(out)
+        )
+        assert result.exit_code == 0, result.output
+        assert "5 row(s) saved" in strip_ansi(result.output)
+        lines = out.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 1 + 5
+        assert "inlet_pressure [" in lines[0]
+        # Saving a log is still not a measurement: no run directory appears.
+        assert not (rig / "runs").exists()
+
+    def test_save_interval_decimates_the_file_not_the_display(self, tmp_path, fake_nidaqmx):
+        rig = init_rig(tmp_path / "rig")
+        fake_nidaqmx.voltages = {"ai0": 2.5}
+        out = tmp_path / "log.csv"
+        result = self.run_preview(
+            rig, "-s", "inlet_pressure", "-n", "5", "--rate", "50",
+            "--save", str(out), "--save-interval", "3600",
+        )
+        assert result.exit_code == 0, result.output
+        output = strip_ansi(result.output)
+        assert "5 sample(s) previewed" in output
+        assert "1 row(s) saved" in output
+        assert len(out.read_text(encoding="utf-8").splitlines()) == 2
+
+    def test_an_existing_save_file_is_refused_before_any_hardware(
+        self, tmp_path, fake_nidaqmx
+    ):
+        rig = init_rig(tmp_path / "rig")
+        out = tmp_path / "log.csv"
+        out.write_text("keep me", encoding="utf-8")
+        before = len(fake_nidaqmx.instances)
+        result = self.run_preview(rig, "-s", "inlet_pressure", "-n", "1", "--save", str(out))
+        assert result.exit_code == 1
+        assert "already exists" in strip_ansi(result.output)
+        assert out.read_text(encoding="utf-8") == "keep me"
+        assert len(fake_nidaqmx.instances) == before
+
+    def test_a_missing_save_directory_is_refused(self, tmp_path, fake_nidaqmx):
+        rig = init_rig(tmp_path / "rig")
+        result = self.run_preview(
+            rig, "-s", "inlet_pressure", "-n", "1", "--save", str(tmp_path / "no" / "log.csv")
+        )
+        assert result.exit_code == 1
+        assert "does not exist" in strip_ansi(result.output)
+
+    def test_save_interval_needs_save(self, tmp_path, fake_nidaqmx):
+        rig = init_rig(tmp_path / "rig")
+        result = self.run_preview(rig, "-s", "inlet_pressure", "-n", "1", "--save-interval", "5")
+        assert result.exit_code == 1
+        assert "--save" in strip_ansi(result.output)
+
+    @pytest.mark.parametrize("bad", ["0", "-1"])
+    def test_a_non_positive_save_interval_is_refused(self, tmp_path, fake_nidaqmx, bad):
+        rig = init_rig(tmp_path / "rig")
+        out = tmp_path / "log.csv"
+        result = self.run_preview(
+            rig, "-s", "inlet_pressure", "-n", "1",
+            "--save", str(out), f"--save-interval={bad}",
+        )
+        assert result.exit_code == 1
+        assert "positive" in strip_ansi(result.output)
+        assert not out.exists()
+
+    def test_append_continues_a_previous_log(self, tmp_path, fake_nidaqmx):
+        rig = init_rig(tmp_path / "rig")
+        fake_nidaqmx.voltages = {"ai0": 2.5}
+        out = tmp_path / "log.csv"
+        args = ["-s", "inlet_pressure", "-n", "2", "--rate", "50", "--save", str(out)]
+        assert self.run_preview(rig, *args).exit_code == 0
+        result = self.run_preview(rig, *args, "--append")
+        assert result.exit_code == 0, result.output
+        lines = out.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 1 + 2 + 1 + 2  # header, 2 rows, restart, 2 rows
+        assert lines[3].endswith("restart")
+
+    def test_rotation_names_the_file_after_the_day(self, tmp_path, fake_nidaqmx):
+        from datetime import datetime
+
+        rig = init_rig(tmp_path / "rig")
+        fake_nidaqmx.voltages = {"ai0": 2.5}
+        result = self.run_preview(
+            rig, "-s", "inlet_pressure", "-n", "2", "--rate", "50",
+            "--save", str(tmp_path / "log.csv"), "--save-rotate", "daily",
+        )
+        assert result.exit_code == 0, result.output
+        today = datetime.now().astimezone().strftime("%Y-%m-%d")
+        assert (tmp_path / f"log_{today}.csv").exists()
+        assert not (tmp_path / "log.csv").exists()
+
+    @pytest.mark.parametrize("flag", [["--append"], ["--save-rotate", "daily"]])
+    def test_save_options_need_save(self, tmp_path, fake_nidaqmx, flag):
+        rig = init_rig(tmp_path / "rig")
+        result = self.run_preview(rig, "-s", "inlet_pressure", "-n", "1", *flag)
+        assert result.exit_code == 1
+        assert "--save" in strip_ansi(result.output)
+
+    def test_bad_rotation_and_outage_values_are_refused(self, tmp_path, fake_nidaqmx):
+        rig = init_rig(tmp_path / "rig")
+        base = ["-s", "inlet_pressure", "-n", "1", "--save", str(tmp_path / "log.csv")]
+        bad_rotation = self.run_preview(rig, *base, "--save-rotate", "hourly")
+        assert bad_rotation.exit_code == 1 and "daily" in strip_ansi(bad_rotation.output)
+        bad_outage = self.run_preview(rig, *base, "--max-outage=-1")
+        assert bad_outage.exit_code == 1 and "negative" in strip_ansi(bad_outage.output)
+
+    def test_a_dead_daq_is_retried_when_saving_and_logged(self, tmp_path, fake_nidaqmx):
+        """With --save a read failure is an outage to wait out, then recorded."""
+        rig = init_rig(tmp_path / "rig")
+        out = tmp_path / "log.csv"
+        fake_nidaqmx.voltages = {"ai0": 2.5}
+        # Opens fine, every read fails: the outage runs out after its first wait.
+        fake_nidaqmx.read_error = RuntimeError("usb gone")
+        result = self.run_preview(
+            rig, "-s", "inlet_pressure", "--rate", "50",
+            "--save", str(out), "--max-outage", "0.5",
+        )
+        assert result.exit_code == 1, result.output
+        output = strip_ansi(result.output)
+        assert "daq lost" in output and "giving up" in output
+        notes = [line.rsplit(",", 1)[-1] for line in out.read_text(encoding="utf-8").splitlines()[1:]]
+        assert any(n.startswith("daq lost") for n in notes)
+
+    def test_without_save_a_dead_daq_still_ends_the_preview(self, tmp_path, fake_nidaqmx):
+        rig = init_rig(tmp_path / "rig")
+        fake_nidaqmx.read_error = RuntimeError("usb gone")
+        result = self.run_preview(rig, "-s", "inlet_pressure", "-n", "3", "--rate", "50")
+        assert result.exit_code == 1
+        assert "Preview stopped" in strip_ansi(result.output)

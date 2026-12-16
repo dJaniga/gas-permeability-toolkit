@@ -28,10 +28,11 @@ makes the threading testable with fakes rather than with a rig and a window.
 from __future__ import annotations
 
 import logging
-import signal
 import threading
 import time
 from typing import Any, Callable, Protocol
+
+from gasperm.shutdown import install_stop_handlers
 
 logger = logging.getLogger(__name__)
 
@@ -112,12 +113,9 @@ def run_with_display(
         else:
             logger.warning("Second interrupt; abandoning the wait.")
 
-    previous_handler = None
-    if install_signal_handler:
-        try:
-            previous_handler = signal.signal(signal.SIGINT, handler)
-        except ValueError:  # pragma: no cover - not on the main thread
-            previous_handler = None
+    # SIGINT, and also SIGTERM / Ctrl+Break / console close: a long run is as
+    # often ended by the OS or a closed window as by Ctrl+C.
+    restore_handlers = install_stop_handlers(handler) if install_signal_handler else None
 
     thread = threading.Thread(target=worker, name="gasperm-acquisition", daemon=True)
     thread.start()
@@ -131,8 +129,8 @@ def run_with_display(
         # The worker is done; nothing else can be waiting on it.
         thread.join()
     finally:
-        if previous_handler is not None:
-            signal.signal(signal.SIGINT, previous_handler)
+        if restore_handlers is not None:
+            restore_handlers()
 
     # A last frame, unconditionally: the run ended somewhere between two ticks,
     # and the operator should be looking at where it finished rather than at

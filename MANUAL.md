@@ -807,8 +807,8 @@ measured.
      4.5s      1.013e+04           101.3               0.412          3.301
 ```
 
-**It computes nothing and stores nothing** — no permeability, no gas lookup, no
-run directory, no CSV. That is what makes it a signal check rather than a
+**It computes nothing and, by default, stores nothing** — no permeability, no gas
+lookup, no run directory, no CSV. (`--save` is the one opt-in exception, below.) That is what makes it a signal check rather than a
 measurement: a command that also derived a permeability would have to invent a
 sample, a gas and a geometry to do it. It never asks for a sample file either; it
 describes the **bench**, reading `hardware.yaml` and `run.yaml` and stopping
@@ -878,6 +878,47 @@ of the traces** — preview runs no detector, so any criterion band would assert
 something never tested. The DAQ is sampled at `daq.sample_rate_hz` (or `--rate`)
 so the plot sees the real noise; the console refreshes at 2 Hz in place, and the
 final sample is always printed so a preview never ends on a stale line.
+
+**`--save FILE.csv` logs the readings, at an interval of its own.** The display and
+plot keep sampling at `--rate` so you still see the real noise; `--save-interval
+SECONDS` sets how often a row reaches the file (default: every sample). Each row is
+the **instantaneous** sample that falls on the interval — not an average, which would
+hide the spikes a signal check is there to find — and a stall that skips several
+intervals yields one row, not a burst. An interval finer than `1/rate` just means
+every sample. Columns carry their unit in the heading — `timestamp`, `elapsed_s`, then
+per signal `inlet_pressure [kPa]` and `inlet_pressure raw [V]` — so the file is the same
+whether or not `--volts` was passed; `pulse_dp`, the probe and bare channels have no
+separate raw column. A missing value is an empty cell. The file is created
+exclusively: an existing one is refused, before any hardware is opened. It is a log
+of a signal check, not a run: no run directory, no sidecar, nothing derived, and
+`klinkenberg`, `summarize` and the rest never see it. A failed write stops the
+preview with exit code 1 rather than carrying on unrecorded. The last column, `note`,
+is empty on data rows and holds an event (`daq lost`, `restart`, `rotate`) on rows without values.
+
+**Long unattended logs.** For a log left running for days or weeks, use
+`--save-rotate daily` (or `weekly`), always with `--save-interval`: at the default of
+every sample, 10 Hz is about 3 GB a month, against about 50 MB at one row per 5 s.
+
+- *A DAQ that stops answering* (a USB glitch, an unplug) is retried instead of ending
+  the log, **when `--save` is given** — a plain preview still stops at the first failed
+  read. The task is closed and reopened with a growing delay (1 s up to 30 s), and the
+  file gets a `daq lost: …` row and, later, a `daq restored after N s` row in the
+  `note` column, so a gap explains itself. `--max-outage` (default one hour; `0` =
+  never) is how long to keep trying before exiting with code 1.
+- *A restart* (reboot, Windows update, closed window) is continued with `--append`:
+  the existing file's columns must match this preview's exactly, or it is refused
+  untouched; a `restart` row marks the seam, and `elapsed_s` carries on from the
+  file's first row so a month plots on one axis. A row cut short by a power failure
+  is left as found and the next row starts on its own line.
+- *Rotation* starts a new file at each local day or ISO week, with its own header and
+  a `rotate` row, so one locked or damaged file cannot take the whole log with it.
+- *Durability*: every row is flushed and fsynced at most once a second, so a power
+  cut loses about a second. Ctrl+C, SIGTERM, Ctrl+Break and closing the console
+  window all stop cleanly and close the file.
+
+None of that keeps the PC awake: disable sleep, and keep Windows Update from
+rebooting the rig, or the log will have gaps (marked, but gaps). Use a UPS if
+the power is unreliable.
 
 The temperature probe is opened **only** if `temperature` is among the selected
 signals. Asked for explicitly and failing is fatal; merely part of the default
