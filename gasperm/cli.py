@@ -1371,6 +1371,19 @@ def preview_command(
              "stops answering (logged as 'daq lost' / 'daq restored' rows) before "
              "giving up with exit 1. 0 never gives up.",
     ),
+    baseline: bool = typer.Option(
+        False, "--baseline",
+        help="Capture the initial state (the mean of the first --baseline-window "
+             "seconds) and show every signal's change since then as an extra "
+             "'d ...' column on the console. With --save the initial state is also "
+             "written as the first data row, note 'initial'; the differences are "
+             "never saved.",
+    ),
+    baseline_window: Optional[float] = typer.Option(
+        None, "--baseline-window", metavar="SECONDS",
+        help="With --baseline: how long to average for the initial state "
+             "(default 5).",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """Watch the rig's raw signals. Computes nothing; stores nothing unless --save.
@@ -1385,12 +1398,19 @@ def preview_command(
     still creates no run directory and derives nothing. For a log left running
     for days or weeks, add --save-rotate, and restart with --append if the PC
     does: a DAQ that stops answering is retried rather than ending the log.
+
+    --baseline shows how far each signal has moved since the start. With --save
+    the file's first data row holds that initial state; the rows of the first
+    --baseline-window seconds are written after it, so they reach disk that
+    much later.
     """
     from gasperm.config import load_bench_config
     from gasperm.hardware.daq import DaqError, NiDaqAnalogInput
     from gasperm.live import run_with_display
     from gasperm.preview import (
         GROUPS,
+        DEFAULT_BASELINE_WINDOW_S,
+        BaselineTracker,
         ConsoleThrottle,
         PreviewError,
         PreviewLoop,
@@ -1475,6 +1495,19 @@ def preview_command(
     if max_outage < 0.0:
         _fail(f"--max-outage cannot be negative, got {max_outage:g}.")
         return
+    if baseline_window is not None and not baseline:
+        _fail("--baseline-window describes the initial state; pass --baseline too.")
+        return
+    if baseline_window is not None and baseline_window <= 0.0:
+        _fail(f"--baseline-window must be positive, got {baseline_window:g}.")
+        return
+    tracker = (
+        BaselineTracker(
+            baseline_window if baseline_window is not None else DEFAULT_BASELINE_WINDOW_S
+        )
+        if baseline
+        else None
+    )
     if save is not None:
         # With rotation the file that matters is today's / this week's one.
         first_file = rotated_path(save, save_rotate, datetime.now().astimezone())
@@ -1555,7 +1588,12 @@ def preview_command(
     if save is not None:
         try:
             recorder = PreviewRecorder(
-                save, signals, save_interval, append=append, rotate=save_rotate
+                save,
+                signals,
+                save_interval,
+                append=append,
+                rotate=save_rotate,
+                baseline=tracker,
             ).open()
         except (OSError, PreviewError) as exc:
             if analog_source is not None:
@@ -1592,8 +1630,21 @@ def preview_command(
             "computed and no run directory is made.",
             fg=typer.colors.CYAN,
         )
+    if tracker is not None:
+        held = (
+            f" The file's first data row will be that initial state; rows from the "
+            f"first {tracker.window_s:g} s are written after it."
+            if recorder is not None
+            else ""
+        )
+        typer.secho(
+            f"Baseline: averaging the first {tracker.window_s:g} s as the initial "
+            f"state; 'd' columns show the change since. Differences are display "
+            f"only.{held}",
+            fg=typer.colors.CYAN,
+        )
     typer.echo("")
-    typer.echo(preview_header(signals, volts=volts))
+    typer.echo(preview_header(signals, volts=volts, deltas=tracker is not None))
 
     # The DAQ is sampled at the full rate so the plot and any judgement about
     # noise see the real signal; the console is throttled because ten updates a
@@ -1602,7 +1653,7 @@ def preview_command(
     live = sys.stdout.isatty()
 
     def show(sample) -> None:
-        line = format_preview_line(sample, signals, volts=volts)
+        line = format_preview_line(sample, signals, volts=volts, baseline=tracker)
         if live:
             # Rewrite one line in place: a preview is watched, not read back.
             typer.echo(f"\r{line}", nl=False)
@@ -1636,6 +1687,9 @@ def preview_command(
         ).open()
 
     def on_sample(sample) -> None:
+        if tracker is not None:
+            # Before the recorder, which holds its rows until the window closes.
+            tracker.add(sample)
         if live_plot is not None:
             # Buffering only; the drawing belongs to the main thread. See
             # `run_with_display`.

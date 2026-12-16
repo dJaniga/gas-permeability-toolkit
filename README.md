@@ -191,6 +191,7 @@ gasperm preview --volts                          # raw volts, uncalibrated
 gasperm preview -s ai7 -d 30                     # an input the config says nothing about
 gasperm preview -s pulse --save pulse.csv --save-interval 5   # also log a row every 5 s
 gasperm preview -s pulse --save pulse.csv --save-interval 5 --save-rotate daily --append   # weeks-long log
+gasperm preview -s pulse --baseline --save pulse.csv   # show change since the start; save the initial state
 ```
 
 | option | |
@@ -204,6 +205,8 @@ gasperm preview -s pulse --save pulse.csv --save-interval 5 --save-rotate daily 
 | `--save-interval SECONDS` | seconds between rows in that file (default: every sample); display keeps running at `--rate` |
 | `--save-rotate none\|daily\|weekly` | new file per day / ISO week (`pulse_2026-12-14.csv`) for logs left running |
 | `--append` | continue an existing `--save` file after a restart (columns must match) |
+| `--baseline` | capture the initial state (mean of the first few seconds) and show each signal's change since as a `d ...` column; with `--save` the first data row (`note = initial`) holds it. Differences are never saved |
+| `--baseline-window SECONDS` | with `--baseline`: how long to average for the initial state (default 5) |
 | `--max-outage SECONDS` | with `--save`: how long to keep reopening a DAQ that stopped answering (default 3600; 0 = forever) |
 
 Computes nothing and, unless you pass `--save`, stores nothing — no permeability,

@@ -895,6 +895,20 @@ of a signal check, not a run: no run directory, no sidecar, nothing derived, and
 preview with exit code 1 rather than carrying on unrecorded. The last column, `note`,
 is empty on data rows and holds an event (`daq lost`, `restart`, `rotate`) on rows without values.
 
+**`--baseline` shows the drift since the start.** The initial state is the mean of
+the first `--baseline-window` seconds (default 5), not the first sample: one reading
+carries its own noise into every difference after it, and a preview is the tool for
+looking at small drifts. Each signal then gets a `d <heading>` column — current minus
+initial, in the unit the column shows (volts under `--volts`) — which reads `--` until
+the window closes. The difference is **display only**: it is never written to the file
+or drawn on the plot. With `--save` the file carries the initial state itself, once, as
+the first data row with `note = initial` (same columns, so `--append` and any reader are
+unaffected). It is only known after the window, so the rows and events from those first
+seconds are held back and written *after* it, reaching disk up to the window late; a run
+stopped sooner finishes the baseline from what it has. Each `--append` session writes
+its own `initial` row after its `restart` row; with `--save-rotate` only the file open
+when the window closes gets one.
+
 **Long unattended logs.** For a log left running for days or weeks, use
 `--save-rotate daily` (or `weekly`), always with `--save-interval`: at the default of
 every sample, 10 Hz is about 3 GB a month, against about 50 MB at one row per 5 s.
