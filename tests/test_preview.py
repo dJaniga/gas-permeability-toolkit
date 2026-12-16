@@ -25,6 +25,7 @@ from gasperm.config import ConfigError, GaspermConfig, load_bench_config  # noqa
 from gasperm.hardware.daq import DaqError  # noqa: E402
 from gasperm.preview import (  # noqa: E402
     ConsoleThrottle,
+    BaselineTracker,
     PreviewError,
     PreviewLoop,
     PreviewRecorder,
@@ -1507,3 +1508,259 @@ class TestPreviewCommand:
         result = self.run_preview(rig, "-s", "inlet_pressure", "-n", "3", "--rate", "50")
         assert result.exit_code == 1
         assert "Preview stopped" in strip_ansi(result.output)
+
+
+class TestBaselineTracker:
+    """The initial state: a mean over the window, not one noisy sample."""
+
+    @staticmethod
+    def sample(elapsed, **values):
+        return PreviewSample(
+            index=0, elapsed_s=elapsed, values=values, raw={k: v / 100 for k, v in values.items()}
+        )
+
+    def test_it_is_the_mean_of_the_window_and_excludes_the_closing_sample(self):
+        tracker = BaselineTracker(window_s=5.0)
+        for elapsed, value in ((0.0, 10.0), (2.0, 12.0), (4.0, 14.0)):
+            tracker.add(self.sample(elapsed, p=value))
+        assert not tracker.complete and tracker.values is None
+        tracker.add(self.sample(5.0, p=100.0))  # first sample at the window's end
+        assert tracker.complete
+        assert tracker.values == {"p": 12.0}
+        assert tracker.raw == {"p": pytest.approx(0.12)}
+        tracker.add(self.sample(6.0, p=999.0))  # a closed window takes nothing more
+        assert tracker.values == {"p": 12.0}
+
+    def test_the_window_counts_from_the_first_sample_not_from_zero(self):
+        tracker = BaselineTracker(window_s=2.0)
+        tracker.add(self.sample(100.0, p=1.0))
+        tracker.add(self.sample(101.5, p=3.0))
+        assert not tracker.complete
+        tracker.add(self.sample(102.0, p=50.0))
+        assert tracker.values == {"p": 2.0} and tracker.elapsed_s == 100.0
+
+    def test_a_signal_missing_from_some_samples_is_averaged_over_the_rest(self):
+        tracker = BaselineTracker(window_s=5.0)
+        tracker.add(self.sample(0.0, p=10.0, t=20.0))
+        tracker.add(self.sample(1.0, p=12.0))  # probe gap
+        tracker.finish()
+        assert tracker.values == {"p": 11.0, "t": 20.0}
+
+    def test_finishing_early_uses_what_there_is_and_nothing_gives_none(self):
+        tracker = BaselineTracker(window_s=5.0)
+        tracker.add(self.sample(0.0, p=4.0))
+        tracker.finish()
+        assert tracker.complete and tracker.values == {"p": 4.0}
+        empty = BaselineTracker()
+        empty.finish()
+        assert empty.complete and empty.values is None
+
+    def test_a_non_positive_window_is_refused(self):
+        with pytest.raises(ValueError):
+            BaselineTracker(window_s=0.0)
+
+
+class TestBaselineConsole:
+    def signals(self, *keys):
+        return resolve_signals(GaspermConfig(), list(keys))
+
+    @staticmethod
+    def completed(values, raw=None):
+        tracker = BaselineTracker(window_s=1.0)
+        tracker.add(PreviewSample(index=0, elapsed_s=0.0, values=values, raw=raw or {}))
+        tracker.finish()
+        return tracker
+
+    def test_the_header_and_line_gain_a_delta_column_per_signal(self):
+        signals = self.signals("inlet_pressure", "outlet_pressure")
+        header = preview_header(signals, deltas=True)
+        assert "d P1 (kPa)" in header and "d P2 (kPa)" in header
+        assert header.index("P1 (kPa)") < header.index("d P1 (kPa)") < header.index("P2 (kPa)")
+        assert preview_header(signals) == preview_header(signals, deltas=False)
+        assert "d P1" not in preview_header(signals)
+
+    def test_delta_is_current_minus_initial_and_signed(self):
+        signals = self.signals("inlet_pressure")
+        tracker = self.completed({"inlet_pressure": 250.0})
+        sample = PreviewSample(index=1, elapsed_s=9.0, values={"inlet_pressure": 247.5})
+        line = format_preview_line(sample, signals, baseline=tracker)
+        assert line.split()[-2:] == ["247.5", "-2.5"]
+        up = PreviewSample(index=1, elapsed_s=9.0, values={"inlet_pressure": 251.0})
+        assert format_preview_line(up, signals, baseline=tracker).split()[-1] == "+1"
+
+    def test_it_reads_dashes_until_the_window_has_closed(self):
+        signals = self.signals("inlet_pressure")
+        tracker = BaselineTracker(window_s=5.0)
+        sample = PreviewSample(index=0, elapsed_s=0.0, values={"inlet_pressure": 250.0})
+        tracker.add(sample)
+        assert format_preview_line(sample, signals, baseline=tracker).split()[-2:] == ["250", "--"]
+
+    def test_a_probe_gap_reads_dashes_not_a_stale_number(self):
+        signals = self.signals("temperature")
+        tracker = self.completed({"temperature": 20.0})
+        sample = PreviewSample(index=1, elapsed_s=2.0, values={}, temperature_ok=False)
+        line = format_preview_line(sample, signals, baseline=tracker)
+        assert line.split()[1:3] == ["--", "--"]
+
+    def test_volts_mode_differences_the_volts(self):
+        signals = self.signals("inlet_pressure")
+        tracker = self.completed({"inlet_pressure": 250.0}, raw={"inlet_pressure": 2.5})
+        sample = PreviewSample(
+            index=1, elapsed_s=2.0, values={"inlet_pressure": 300.0}, raw={"inlet_pressure": 2.75}
+        )
+        line = format_preview_line(sample, signals, volts=True, baseline=tracker)
+        assert line.split()[-2:] == ["2.75", "+0.25"]
+        assert "d P1 (V)" in preview_header(signals, volts=True, deltas=True)
+
+    def test_without_a_baseline_the_line_is_unchanged(self):
+        signals = self.signals("inlet_pressure")
+        sample = PreviewSample(index=0, elapsed_s=0.0, values={"inlet_pressure": 250.0})
+        assert format_preview_line(sample, signals) == format_preview_line(
+            sample, signals, baseline=None
+        )
+
+
+class TestRecorderBaseline:
+    """``--save --baseline``: the initial state is the first data row."""
+
+    def make(self, tmp_path, *, window_s=1.0, keys=("inlet_pressure",), interval_s=None, **kw):
+        signals = resolve_signals(GaspermConfig(), list(keys))
+        tracker = BaselineTracker(window_s=window_s)
+        recorder = PreviewRecorder(
+            tmp_path / "log.csv", signals, interval_s, baseline=tracker, **kw
+        ).open()
+        return recorder, tracker
+
+    @staticmethod
+    def feed(recorder, tracker, elapsed, value):
+        sample = PreviewSample(
+            index=0,
+            elapsed_s=elapsed,
+            values={"inlet_pressure": value},
+            raw={"inlet_pressure": value / 100},
+        )
+        tracker.add(sample)  # the command's order: tracker first, then the recorder
+        return recorder.offer(sample)
+
+    @staticmethod
+    def rows(recorder):
+        import csv
+
+        recorder.close()
+        with open(recorder.path, newline="", encoding="utf-8") as handle:
+            return list(csv.DictReader(handle))
+
+    def test_the_initial_row_comes_first_then_the_held_rows_in_order(self, tmp_path):
+        recorder, tracker = self.make(tmp_path, window_s=1.0)
+        for i, value in enumerate((100.0, 102.0, 104.0)):  # t = 0, 0.5, 1.0 (closes)
+            self.feed(recorder, tracker, i * 0.5, value)
+        assert recorder.rows_written == 3
+        self.feed(recorder, tracker, 1.5, 110.0)
+        rows = self.rows(recorder)
+        assert [r["note"] for r in rows] == ["initial", "", "", "", ""]
+        assert [float(r["elapsed_s"]) for r in rows] == [0.0, 0.0, 0.5, 1.0, 1.5]
+        # Mean of the two samples inside the window; the closing one is excluded.
+        assert float(rows[0]["inlet_pressure [kPa]"]) == 101.0
+        assert float(rows[0]["inlet_pressure raw [V]"]) == pytest.approx(1.01)
+        assert [float(r["inlet_pressure [kPa]"]) for r in rows[1:]] == [100.0, 102.0, 104.0, 110.0]
+
+    def test_nothing_reaches_the_file_until_the_window_closes(self, tmp_path):
+        recorder, tracker = self.make(tmp_path, window_s=10.0)
+        assert self.feed(recorder, tracker, 0.0, 1.0) is False
+        assert recorder.rows_written == 0
+        assert recorder.path.read_text(encoding="utf-8").count("\n") == 1  # header only
+
+    def test_closing_early_still_writes_initial_then_the_held_rows(self, tmp_path):
+        recorder, tracker = self.make(tmp_path, window_s=60.0)
+        self.feed(recorder, tracker, 0.0, 10.0)
+        self.feed(recorder, tracker, 1.0, 20.0)
+        rows = self.rows(recorder)
+        assert [r["note"] for r in rows] == ["initial", "", ""]
+        assert float(rows[0]["inlet_pressure [kPa]"]) == 15.0
+        assert recorder.rows_written == 2
+
+    def test_a_run_with_no_samples_writes_no_initial_row(self, tmp_path):
+        recorder, _ = self.make(tmp_path)
+        assert self.rows(recorder) == []
+
+    def test_an_event_during_the_window_is_ordered_after_the_initial_row(self, tmp_path):
+        recorder, tracker = self.make(tmp_path, window_s=1.0)
+        self.feed(recorder, tracker, 0.0, 10.0)
+        recorder.note("daq lost: test", 0.4)
+        self.feed(recorder, tracker, 1.2, 30.0)
+        rows = self.rows(recorder)
+        assert [r["note"] for r in rows] == ["initial", "", "daq lost: test", ""]
+
+    def test_decimation_applies_to_the_held_rows_too(self, tmp_path):
+        recorder, tracker = self.make(tmp_path, window_s=2.0, interval_s=1.0)
+        for i in range(31):  # 3 s at 10 Hz
+            self.feed(recorder, tracker, i * 0.1, float(i))
+        rows = self.rows(recorder)
+        assert rows[0]["note"] == "initial"
+        assert [float(r["elapsed_s"]) for r in rows[1:]] == pytest.approx([0.0, 1.0, 2.0, 3.0])
+
+    def test_the_header_is_unchanged_and_no_difference_is_ever_saved(self, tmp_path):
+        recorder, tracker = self.make(tmp_path)
+        self.feed(recorder, tracker, 0.0, 1.0)
+        columns = recorder.columns()
+        assert columns == [
+            "timestamp", "elapsed_s", "inlet_pressure [kPa]", "inlet_pressure raw [V]", "note",
+        ]
+
+    def test_append_writes_this_sessions_initial_row_after_the_restart_row(self, tmp_path):
+        recorder, tracker = self.make(tmp_path, window_s=1.0)
+        self.feed(recorder, tracker, 0.0, 5.0)
+        self.feed(recorder, tracker, 1.0, 6.0)
+        recorder.close()
+        again, tracker2 = self.make(tmp_path, window_s=1.0, append=True)
+        self.feed(again, tracker2, 0.0, 7.0)
+        rows = self.rows(again)
+        assert [r["note"] for r in rows] == ["initial", "", "", "restart", "initial", ""]
+
+
+class TestBaselineCommand:
+    def run_preview(self, rig, *args):
+        return runner.invoke(app, ["preview", "-c", str(rig), *args])
+
+    def test_the_console_gains_delta_columns(self, tmp_path, fake_nidaqmx):
+        rig = init_rig(tmp_path / "rig")
+        fake_nidaqmx.voltages = {"ai0": 2.0}
+        result = self.run_preview(
+            rig, "-s", "inlet_pressure", "--baseline", "--baseline-window", "0.05",
+            "-n", "6", "--rate", "50",
+        )
+        assert result.exit_code == 0, result.output
+        output = strip_ansi(result.output)
+        assert "d P1 (kPa)" in output
+        assert "+0" in output  # a steady signal differs from its own mean by nothing
+        assert list(rig.rglob("*.csv")) == []
+
+    def test_save_puts_the_initial_state_first(self, tmp_path, fake_nidaqmx):
+        import csv
+
+        rig = init_rig(tmp_path / "rig")
+        fake_nidaqmx.voltages = {"ai0": 2.0}
+        out = tmp_path / "log.csv"
+        result = self.run_preview(
+            rig, "-s", "inlet_pressure", "--baseline", "--baseline-window", "0.05",
+            "--save", str(out), "-n", "6", "--rate", "50",
+        )
+        assert result.exit_code == 0, result.output
+        with open(out, newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle))
+        assert rows[0]["note"] == "initial"
+        assert all(r["note"] == "" for r in rows[1:])
+        assert len(rows) == 7  # six samples and the initial state
+        assert not any(c.lstrip().startswith("d ") for c in rows[0])
+
+    def test_baseline_window_needs_baseline(self, tmp_path, fake_nidaqmx):
+        rig = init_rig(tmp_path / "rig")
+        result = self.run_preview(rig, "--baseline-window", "3", "-n", "1")
+        assert result.exit_code != 0
+        assert "--baseline" in strip_ansi(result.output)
+
+    def test_a_non_positive_window_is_refused(self, tmp_path, fake_nidaqmx):
+        rig = init_rig(tmp_path / "rig")
+        result = self.run_preview(rig, "--baseline", "--baseline-window", "0", "-n", "1")
+        assert result.exit_code != 0
+        assert "positive" in strip_ansi(result.output)

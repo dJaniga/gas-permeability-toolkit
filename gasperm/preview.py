@@ -58,6 +58,9 @@ __all__ = [
     "SignalSource",
     "PreviewSignal",
     "PreviewSample",
+    "BaselineTracker",
+    "DEFAULT_BASELINE_WINDOW_S",
+    "INITIAL_NOTE",
     "PreviewLoop",
     "ConsoleThrottle",
     "PreviewRecorder",
@@ -217,6 +220,80 @@ class PreviewSample:
     raw: Mapping[str, float] = field(default_factory=dict)
     #: False when the probe had nothing to give and its column is a gap.
     temperature_ok: bool = True
+
+
+#: Default length of the ``--baseline`` averaging window, in seconds.
+DEFAULT_BASELINE_WINDOW_S: float = 5.0
+
+#: ``note`` text of the row that carries the baseline in a ``--save`` file.
+INITIAL_NOTE = "initial"
+
+
+class BaselineTracker:
+    """The *initial state* of a preview: the mean of its first few seconds.
+
+    ``--baseline`` shows every signal's change since the start. The reference is
+    a mean over ``window_s`` rather than the first sample, because a single
+    reading carries its own noise into every difference that follows -- and a
+    preview is exactly the tool for looking at small drifts.
+
+    Fed one sample at a time by the command (O(1) memory: running sums, not a
+    list), it becomes :attr:`complete` on the first sample at or after the end
+    of the window; that sample is *not* part of the mean. A signal absent from
+    a sample (the probe had nothing to give) is simply skipped in that sample.
+    Display-side only: the difference is never written to the ``--save`` file --
+    the file carries the baseline itself, once, as an ``initial`` row.
+    """
+
+    def __init__(self, window_s: float = DEFAULT_BASELINE_WINDOW_S) -> None:
+        if window_s <= 0.0:
+            raise ValueError(f"window_s must be positive, got {window_s}")
+        self.window_s = window_s
+        #: Elapsed time of the first sample, or ``None`` before any.
+        self.elapsed_s: float | None = None
+        #: Mean display value per signal key; ``None`` until complete (or if
+        #: the run ended without a single sample).
+        self.values: dict[str, float] | None = None
+        #: Mean raw source value per signal key, likewise.
+        self.raw: dict[str, float] | None = None
+        #: Whether the window has closed, so ``values`` is final.
+        self.complete = False
+        self._sums: dict[str, list[float]] = {}
+        self._raw_sums: dict[str, list[float]] = {}
+
+    @staticmethod
+    def _accumulate(sums: dict[str, list[float]], source: Mapping[str, float]) -> None:
+        for key, value in source.items():
+            if not math.isfinite(value):
+                continue
+            slot = sums.setdefault(key, [0.0, 0.0])
+            slot[0] += value
+            slot[1] += 1.0
+
+    def add(self, sample: PreviewSample) -> None:
+        """Take one sample into the window, or close the window if it is over."""
+        if self.complete:
+            return
+        if self.elapsed_s is None:
+            self.elapsed_s = sample.elapsed_s
+        elif sample.elapsed_s - self.elapsed_s >= self.window_s:
+            self.finish()
+            return
+        self._accumulate(self._sums, sample.values)
+        self._accumulate(self._raw_sums, sample.raw)
+
+    def finish(self) -> None:
+        """Close the window with what has been collected.
+
+        Called by :meth:`add` when the window ends, and by whoever is stopping
+        early so a short run still has a baseline. With no samples there is none.
+        """
+        if self.complete:
+            return
+        self.complete = True
+        if self._sums:
+            self.values = {k: total / n for k, (total, n) in self._sums.items()}
+            self.raw = {k: total / n for k, (total, n) in self._raw_sums.items()}
 
 
 # --------------------------------------------------------------------------
@@ -720,26 +797,59 @@ def _column_widths(signals: Sequence[PreviewSignal], *, volts: bool) -> list[int
     ]
 
 
-def preview_header(signals: Sequence[PreviewSignal], *, volts: bool = False) -> str:
-    """Header matching :func:`format_preview_line`'s columns."""
+def _delta_heading(signal_: PreviewSignal, *, volts: bool) -> str:
+    # ASCII on purpose: the rest of the console output is, and a cp1252 Windows
+    # console cannot encode a Greek capital delta.
+    return f"d {_column_heading(signal_, volts=volts)}"
+
+
+def _delta_width(signal_: PreviewSignal, *, volts: bool) -> int:
+    return max(len(_delta_heading(signal_, volts=volts)) + 2, _MIN_COLUMN)
+
+
+def preview_header(
+    signals: Sequence[PreviewSignal], *, volts: bool = False, deltas: bool = False
+) -> str:
+    """Header matching :func:`format_preview_line`'s columns.
+
+    ``deltas`` adds the ``d <heading>`` column that follows each signal when the
+    line is formatted with a baseline.
+    """
     widths = _column_widths(signals, volts=volts)
-    columns = "".join(
-        f"{_column_heading(s, volts=volts):>{width}}"
-        for s, width in zip(signals, widths)
-    )
+    columns = ""
+    for signal_, width in zip(signals, widths):
+        columns += f"{_column_heading(signal_, volts=volts):>{width}}"
+        if deltas:
+            delta_width = _delta_width(signal_, volts=volts)
+            columns += f"{_delta_heading(signal_, volts=volts):>{delta_width}}"
     return f"{'time':>9}{columns}"
 
 
 def format_preview_line(
-    sample: PreviewSample, signals: Sequence[PreviewSignal], *, volts: bool = False
+    sample: PreviewSample,
+    signals: Sequence[PreviewSignal],
+    *,
+    volts: bool = False,
+    baseline: BaselineTracker | None = None,
 ) -> str:
-    """One console line: the elapsed time and one column per signal."""
+    """One console line: the elapsed time and one column per signal.
+
+    With a ``baseline`` each signal is followed by its change since the initial
+    state (current minus baseline, in the unit the column shows). It reads ``--``
+    until the baseline window has closed, or when either side is missing.
+    """
     parts = [f"{sample.elapsed_s:8.1f}s"]
     for signal_, width in zip(signals, _column_widths(signals, volts=volts)):
-        source = sample.raw if signal_.shown_as_volts(volts=volts) else sample.values
+        as_volts = signal_.shown_as_volts(volts=volts)
+        source = sample.raw if as_volts else sample.values
         value = source.get(signal_.key)
         text = "--" if value is None else f"{value:.4g}"
         parts.append(f"{text:>{width}}")
+        if baseline is not None:
+            reference = baseline.raw if as_volts else baseline.values
+            start = None if reference is None else reference.get(signal_.key)
+            delta = "--" if value is None or start is None else f"{value - start:+.4g}"
+            parts.append(f"{delta:>{_delta_width(signal_, volts=volts)}}")
     line = "".join(parts)
     if not sample.temperature_ok:
         # The probe column would otherwise just look like a steady reading.
@@ -831,6 +941,15 @@ class PreviewRecorder:
     fresh file that is this session's start; for an appended file it continues
     from the first row already there, so a month plots on one axis across
     restarts.
+
+    With a ``baseline`` (``--baseline``) the file also carries the *initial
+    state*, as a row whose note is ``initial`` -- same columns, no new ones, so
+    ``--append`` header matching and any reader of the file are unaffected. It is
+    only known once the baseline window has closed, so the rows and events that
+    arrive meanwhile are held back and written *after* it: the initial row is
+    the first data row, at the cost of the window's rows reaching disk up to
+    ``window_s`` late. Closing early finishes the baseline from what there is. The
+    difference from the baseline is a display quantity and is never written.
     """
 
     def __init__(
@@ -844,6 +963,7 @@ class PreviewRecorder:
         clock: Callable[[], datetime] = _local_now,
         monotonic: Callable[[], float] = time.monotonic,
         fsync_interval_s: float = 1.0,
+        baseline: BaselineTracker | None = None,
     ) -> None:
         """Args:
         path: File to create (the base name when rotating).
@@ -851,6 +971,8 @@ class PreviewRecorder:
         interval_s: Seconds between rows; ``None`` records every sample.
         append: Continue an existing file instead of refusing it.
         rotate: ``none``, ``daily`` or ``weekly``.
+        baseline: Tracker the caller feeds with every sample. When given, the
+            file starts (after any ``restart`` row) with an ``initial`` row.
         clock: Wall clock; injectable so rotation can be tested.
         monotonic: Clock for fsync throttling; injectable likewise.
         fsync_interval_s: Minimum seconds between fsyncs.
@@ -876,6 +998,11 @@ class PreviewRecorder:
         self._next_due = 0.0
         self._elapsed_offset = 0.0
         self._resume_first_timestamp: datetime | None = None
+        self._baseline = baseline
+        #: Rows and events held back until the baseline is known:
+        #: ``("sample", when, sample)`` or ``("note", when, (text, elapsed_s))``.
+        self._pending: list[tuple[str, datetime, object]] = []
+        self._baseline_released = baseline is None
 
     @property
     def path(self) -> Path:
@@ -990,7 +1117,15 @@ class PreviewRecorder:
         handle.close()
 
     def close(self) -> None:
-        """Sync and close the file. Safe to call twice or before ``open``."""
+        """Sync and close the file. Safe to call twice or before ``open``.
+
+        A baseline that never completed (the run was shorter than its window) is
+        finished from what it has first, so the held-back rows are still written
+        and in order.
+        """
+        if self._handle is not None and not self._baseline_released:
+            self._baseline.finish()
+            self._release_pending()
         self._close_file()
         atexit.unregister(self.close)
 
@@ -1056,6 +1191,16 @@ class PreviewRecorder:
         if self._writer is None or self._handle is None:
             raise RuntimeError("PreviewRecorder.open() has not been called")
         now = self._clock()
+        if not self._baseline_released:
+            # The caller feeds the tracker before offering, so the sample that
+            # closes the window is already counted as complete here.
+            self._pending.append(("sample", now, sample))
+            if self._baseline.complete:
+                return self._release_pending()
+            return False
+        return self._write_sample(now, sample)
+
+    def _write_sample(self, now: datetime, sample: PreviewSample) -> bool:
         self._rotate_if_due(now, sample.elapsed_s)
         if self.interval_s is not None and sample.elapsed_s < self._next_due:
             return False
@@ -1074,9 +1219,45 @@ class PreviewRecorder:
         """Write an event row (no values), so a gap in the data explains itself."""
         if self._writer is None or self._handle is None:
             raise RuntimeError("PreviewRecorder.open() has not been called")
-        self._write_row(self._clock(), elapsed_s, text)
+        if not self._baseline_released:
+            self._pending.append(("note", self._clock(), (text, elapsed_s)))
+            return
+        self._write_note(self._clock(), text, elapsed_s)
+
+    def _write_note(self, when: datetime, text: str, elapsed_s: float) -> None:
+        self._write_row(when, elapsed_s, text)
         self.notes_written += 1
         self._sync()
+
+    def _release_pending(self) -> bool:
+        """Write the ``initial`` row, then everything held back behind it.
+
+        Returns whether the *last* held sample was written, which is what
+        :meth:`offer` reports for the sample that closed the window.
+        """
+        self._baseline_released = True
+        pending, self._pending = self._pending, []
+        tracker = self._baseline
+        if tracker.values is not None:
+            first_sample = next((p for p in pending if p[0] == "sample"), None)
+            when = first_sample[1] if first_sample else self._clock()
+            initial = PreviewSample(
+                index=0,
+                elapsed_s=tracker.elapsed_s or 0.0,
+                values=tracker.values,
+                raw=tracker.raw or {},
+            )
+            self._write_row(when, initial.elapsed_s, INITIAL_NOTE, sample=initial)
+            self.notes_written += 1
+            self._sync()
+        wrote = False
+        for kind, when, payload in pending:
+            if kind == "sample":
+                wrote = self._write_sample(when, payload)
+            else:
+                text, elapsed_s = payload
+                self._write_note(when, text, elapsed_s)
+        return wrote
 
 
 # --------------------------------------------------------------------------
